@@ -1,0 +1,522 @@
+import SwiftUI
+import AVFoundation
+import CoreAudio
+import AudioToolbox
+import UniformTypeIdentifiers
+
+let sampleRate = 48000.0
+
+struct Loop: Identifiable {
+    let id = UUID()
+    let name: String
+    let left: [Float]
+    let right: [Float]
+    let detected: Double
+    var original: Double
+    var target: Double
+}
+
+/// Kept apart from Player so the ticking position does not redraw the list.
+final class Clock: ObservableObject {
+    @Published var seconds = 0.0      // position in the file
+    var dragging = false
+}
+
+func clockText(_ s: Double) -> String { String(format: "%d:%02d", Int(s) / 60, Int(s) % 60) }
+
+struct OutputDevice: Identifiable, Hashable {
+    let id: AudioDeviceID
+    let name: String
+}
+
+// MARK: - CoreAudio helpers
+
+func address(_ selector: AudioObjectPropertySelector,
+             _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: 0)
+}
+
+func defaultOutput() -> AudioDeviceID {
+    var a = address(kAudioHardwarePropertyDefaultOutputDevice)
+    var id = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &id)
+    return id
+}
+
+func outputDevices() -> [OutputDevice] {
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    var a = address(kAudioHardwarePropertyDevices)
+    var size = UInt32(0)
+    AudioObjectGetPropertyDataSize(system, &a, 0, nil, &size)
+    var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+    AudioObjectGetPropertyData(system, &a, 0, nil, &size, &ids)
+    return ids.compactMap { id in
+        var streams = address(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput)
+        var bytes = UInt32(0)
+        AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &bytes)
+        if bytes == 0 { return nil }
+        var n = address(kAudioObjectPropertyName)
+        var name: Unmanaged<CFString>?
+        var len = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &n, 0, nil, &len, &name) == noErr, let s = name else { return nil }
+        return OutputDevice(id: id, name: s.takeRetainedValue() as String)
+    }
+}
+
+// MARK: - Player
+
+final class Player: ObservableObject {
+    @Published var paths: [String] = []             // the list on the side
+    @Published var notes: [String: String] = [:]    // by file path, saved with the list
+    @Published var loops: [String: Loop] = [:]      // decoded audio, by file path
+    @Published var failed: [String: String] = [:]
+    @Published var selected: String?                // path of the loop in the player
+    private let decoder = DispatchQueue(label: "decode", qos: .userInitiated)
+    private var pending = Set<String>()
+    @Published var playing = false
+    @Published var devices: [OutputDevice] = []
+    @Published var deviceChoice: AudioDeviceID = 0 { didSet { restartEngine() } }   // 0 = system default
+    @Published var status = ""
+
+    let clock = Clock()
+    private var timer: Timer?
+    private let core = lp_create(Int32(sampleRate))!
+    private var engine = AVAudioEngine()
+    private var taps: [Date] = []
+    private var observer: NSObjectProtocol?
+
+    init() {
+        let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self = self, !self.clock.dragging else { return }
+            let now = Double(lp_position(self.core)) / sampleRate
+            if now != self.clock.seconds { self.clock.seconds = now }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        devices = outputDevices()
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        for selector in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice] {
+            var a = address(selector)
+            AudioObjectAddPropertyListenerBlock(system, &a, DispatchQueue.main) { [weak self] _, _ in
+                guard let self = self else { return }
+                self.devices = outputDevices()
+                if self.deviceChoice != 0 && !self.devices.contains(where: { $0.id == self.deviceChoice }) {
+                    self.deviceChoice = 0      // unplugged: fall back to the system output
+                } else {
+                    self.restartEngine()
+                }
+            }
+        }
+        restartEngine()
+    }
+
+    /// Rebuilds the audio graph. The core keeps its place in the loop.
+    func restartEngine() {
+        if let o = observer { NotificationCenter.default.removeObserver(o) }
+        engine.stop()
+        engine = AVAudioEngine()
+
+        var id = deviceChoice != 0 ? deviceChoice : defaultOutput()
+        if let unit = engine.outputNode.audioUnit {
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                 &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+        }
+        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
+        let core = self.core
+        let source = AVAudioSourceNode(format: format) { _, _, frames, list in
+            let b = UnsafeMutableAudioBufferListPointer(list)
+            lp_render(core, b[0].mData!.assumingMemoryBound(to: Float.self),
+                      b[1].mData!.assumingMemoryBound(to: Float.self), Int32(frames))
+            return noErr
+        }
+        engine.attach(source)
+        engine.connect(source, to: engine.mainMixerNode, format: format)
+        do {
+            try engine.start()
+            status = ""
+        } catch {
+            status = "Audio output failed: \(error.localizedDescription)"
+        }
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                if self?.engine.isRunning == false { self?.restartEngine() }
+            }
+        }
+    }
+
+    var current: Loop? { selected.flatMap { loops[$0] } }
+    func add(_ urls: [URL]) {
+        for url in urls where !url.hasDirectoryPath && !paths.contains(url.path) {
+            paths.append(url.path)
+        }
+        for url in urls { failed[url.path] = nil }
+        preload()
+    }
+    func remove(_ path: String) {
+        paths.removeAll { $0 == path }
+        notes[path] = nil
+        release()
+    }
+    func move(_ from: IndexSet, _ to: Int) { paths.move(fromOffsets: from, toOffset: to) }
+
+    /// Saving is optional: a list file holds only the file locations, nothing else.
+    func saveList() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "My set.looplist"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            // one file per line: location, then a tab and the note if there is one
+            let lines = paths.map { p -> String in
+                let note = (notes[p] ?? "").replacingOccurrences(of: "\t", with: " ")
+                return note.isEmpty ? p : p + "\t" + note
+            }
+            try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+            status = ""
+        } catch {
+            status = "Could not save the list: \(error.localizedDescription)"
+        }
+    }
+    func openList() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose a saved .looplist file"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard url.pathExtension == "looplist", let text = try? String(contentsOf: url, encoding: .utf8) else {
+            status = "That is not a saved list"
+            return
+        }
+        paths = []
+        notes = [:]
+        let entries = text.split(separator: "\n").map {
+            $0.split(separator: "\t", maxSplits: 1).map(String.init)
+        }
+        for e in entries where e.count == 2 { notes[e[0]] = e[1] }
+        add(entries.compactMap { $0.first }.map { URL(fileURLWithPath: $0) })
+    }
+
+    /// Holds audio only for the files in the list, plus whatever is loaded in the player.
+    private func release() {
+        let keep = Set(paths)
+        loops = loops.filter { keep.contains($0.key) || $0.key == selected }
+    }
+
+    /// Reads the current event's files in the background so selecting one is instant.
+    private func preload() {
+        release()
+        for path in paths where loops[path] == nil && !pending.contains(path) {
+            pending.insert(path)
+            decoder.async { [weak self] in
+                guard let self = self else { return }
+                let result = Result { try self.decode(URL(fileURLWithPath: path)) }
+                DispatchQueue.main.async {
+                    self.pending.remove(path)
+                    defer { self.release() }   // the list may have changed while reading
+                    switch result {
+                    case .success(let loop):
+                        self.loops[path] = loop
+                        self.failed[path] = nil
+                    case .failure(let error):
+                        self.failed[path] = error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+
+    private func decode(_ url: URL) throws -> Loop {
+        func fail(_ m: String) -> NSError { NSError(domain: "LoopKing", code: 1, userInfo: [NSLocalizedDescriptionKey: m]) }
+        let file = try AVAudioFile(forReading: url)
+        let inFormat = file.processingFormat
+        guard let input = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: AVAudioFrameCount(file.length)) else {
+            throw fail("empty file")
+        }
+        try file.read(into: input)
+        let channels = min(inFormat.channelCount, 2)
+        let outFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: channels)!
+        let capacity = AVAudioFrameCount(Double(input.frameLength) * sampleRate / inFormat.sampleRate) + 4096
+        guard let converter = AVAudioConverter(from: inFormat, to: outFormat),
+              let output = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else {
+            throw fail("unsupported format")
+        }
+        var given = false
+        var error: NSError?
+        converter.convert(to: output, error: &error) { _, status in
+            if given { status.pointee = .endOfStream; return nil }
+            given = true
+            status.pointee = .haveData
+            return input
+        }
+        if let e = error { throw e }
+        let n = Int(output.frameLength)
+        var l = Array(UnsafeBufferPointer(start: output.floatChannelData![0], count: n))
+        var r = channels > 1 ? Array(UnsafeBufferPointer(start: output.floatChannelData![1], count: n)) : l
+
+        // Trim encoder padding only: near-silence, at most 100 ms per end.
+        let limit = Int(sampleRate / 10)
+        func quiet(_ i: Int) -> Bool { abs(l[i]) < 0.001 && abs(r[i]) < 0.001 }
+        var start = 0, end = n
+        while start < min(limit, n) && quiet(start) { start += 1 }
+        while n - end < limit && end > start && quiet(end - 1) { end -= 1 }
+        l = Array(l[start..<end]); r = Array(r[start..<end])
+        if l.count < Int(sampleRate) { throw fail("shorter than one second") }
+
+        var bpm = lp_detect_bpm(l, r, l.count, Int32(sampleRate))
+        if bpm <= 0 { bpm = 100 }
+        return Loop(name: url.deletingPathExtension().lastPathComponent, left: l, right: r,
+                    detected: bpm, original: bpm, target: bpm)
+    }
+
+    func select(_ path: String) {
+        // every load starts fresh: detected tempo, normal speed, from the top
+        for (p, var l) in loops {
+            l.original = l.detected; l.target = l.detected; loops[p] = l
+        }
+        taps = []
+        guard let loop = loops[path] else {
+            status = failed[path].map { "Cannot open this file: \($0)" } ?? "Still loading, try again in a moment"
+            return
+        }
+        status = ""
+        NSApp.keyWindow?.makeFirstResponder(nil)    // hand the keys back to playback
+        selected = path
+        release()
+        let resume = playing
+        lp_load(core, loop.left, loop.right, loop.left.count)
+        lp_set_tempo(core, loop.original, loop.target)
+        if resume { lp_play(core) }
+    }
+
+    func seek(_ seconds: Double) {
+        clock.seconds = seconds
+        lp_seek(core, Int(seconds * sampleRate))
+    }
+
+    func toggle() {
+        guard current != nil else { return }
+        playing.toggle()
+        if playing { lp_play(core) } else { lp_stop(core) }
+    }
+
+    private func update(_ change: (inout Loop) -> Void) {
+        guard let path = selected, var loop = loops[path] else { return }
+        change(&loop)
+        loops[path] = loop
+        lp_set_tempo(core, loop.original, loop.target)
+    }
+
+    /// Live tempo step. Lands on whole BPM numbers.
+    func step(_ delta: Double) {
+        update { $0.target = min(240, max(40, ($0.target + delta).rounded())) }
+    }
+    func resetTempo() { update { $0.target = $0.original } }
+
+    /// Corrections tell the app what the file's real tempo is. Speed goes back to normal.
+    func setOriginal(_ bpm: Double) {
+        update { $0.original = min(240, max(40, bpm)); $0.target = $0.original }
+    }
+    func tap() {
+        let now = Date()
+        if let last = taps.last, now.timeIntervalSince(last) > 2 { taps = [] }
+        taps.append(now)
+        taps = Array(taps.suffix(8))
+        if taps.count >= 4 {
+            let bpm = 60 * Double(taps.count - 1) / now.timeIntervalSince(taps[0])
+            setOriginal((bpm * 10).rounded() / 10)
+        }
+    }
+
+    /// Arrow keys and space, so a page-turner pedal works.
+    func key(_ code: UInt16) -> Bool {
+        switch code {
+        case 49: toggle()          // space
+        case 126: step(1)          // up
+        case 125: step(-1)         // down
+        case 124: step(5)          // right
+        case 123: step(-5)         // left
+        default: return false
+        }
+        return true
+    }
+}
+
+// MARK: - Screen
+
+struct ContentView: View {
+    @ObservedObject var player: Player
+    @State private var importing = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar.frame(width: 300)
+            Divider()
+            controls
+        }
+        .frame(minWidth: 820, minHeight: 480)
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result else { return }
+            player.add(urls)
+        }
+    }
+
+    var sidebar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button("Open list…") { player.openList() }
+                Spacer()
+                Button("Save list…") { player.saveList() }.disabled(player.paths.isEmpty)
+            }
+            List(selection: Binding<String?>(get: { player.selected },
+                                             set: { if let p = $0, p != player.selected { player.select(p) } })) {
+                ForEach(player.paths, id: \.self) { path in row(path).tag(path) }
+                    .onMove { player.move($0, $1) }
+            }
+            .overlay(Group {
+                if player.paths.isEmpty { Text("Drop audio files here").foregroundColor(.secondary) }
+            })
+            Button("Add loops…") { importing = true }
+        }
+        .padding(10)
+        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+            for p in providers {
+                _ = p.loadObject(ofClass: URL.self) { url, _ in
+                    if let url = url { DispatchQueue.main.async { player.add([url]) } }
+                }
+            }
+            return true
+        }
+    }
+
+    func row(_ path: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+        HStack {
+            Image(systemName: "speaker.wave.2.fill")
+                .opacity(path == player.selected && player.playing ? 1 : 0)
+            Text(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent).lineLimit(1)
+            Spacer()
+            if let loop = player.loops[path] {
+                Text("\(String(format: "%.0f", loop.target)) · \(clockText(Double(loop.left.count) / sampleRate * loop.original / loop.target))")
+                    .foregroundColor(.secondary).monospacedDigit()
+            } else {
+                Text(player.failed[path] == nil ? "…" : "can't open").foregroundColor(.secondary)
+            }
+        }
+            TextField("Add note", text: Binding(get: { player.notes[path] ?? "" },
+                                                set: { player.notes[path] = $0 }))
+                .textFieldStyle(.plain).font(.caption).foregroundColor(.secondary)
+                .padding(.leading, 24)
+        }
+        .padding(.vertical, 4)
+        .contextMenu { Button("Remove from list") { player.remove(path) } }
+    }
+
+    var controls: some View {
+        VStack(spacing: 14) {
+            HStack {
+                Spacer()
+                Picker("Output", selection: $player.deviceChoice) {
+                    Text("System default").tag(AudioDeviceID(0))
+                    ForEach(player.devices) { Text($0.name).tag($0.id) }
+                }.frame(maxWidth: 280)
+            }
+            Spacer()
+            Text(player.current?.name ?? "Pick a loop").font(.title2).lineLimit(1)
+            if let path = player.selected, let note = player.notes[path], !note.isEmpty {
+                Text(note).font(.title3).foregroundColor(.orange).multilineTextAlignment(.center)
+            }
+            HStack(spacing: 48) {
+                readout("DETECTED (FILE) BPM", player.current?.original, .orange)
+                readout("PLAYING BPM", player.current?.target, .primary)
+            }
+            HStack {
+                Text("Wrong detection?").foregroundColor(.secondary)
+                Button("½") { if let c = player.current { player.setOriginal(c.original / 2) } }
+                Button("×2") { if let c = player.current { player.setOriginal(c.original * 2) } }
+                Button("−0.1") { if let c = player.current { player.setOriginal(c.original - 0.1) } }
+                Button("+0.1") { if let c = player.current { player.setOriginal(c.original + 0.1) } }
+                Button("Tap") { player.tap() }
+            }
+            if let loop = player.current {
+                SeekBar(player: player, clock: player.clock,
+                        length: Double(loop.left.count) / sampleRate,
+                        speed: loop.target / loop.original)
+            }
+            HStack {
+                big("−5") { player.step(-5) }
+                big("−1") { player.step(-1) }
+                big(player.playing ? "Stop" : "Play") { player.toggle() }
+                big("+1") { player.step(1) }
+                big("+5") { player.step(5) }
+            }
+            Button("Reset speed") { player.resetTempo() }
+            Text(player.status).foregroundColor(.red).font(.caption)
+        }
+        .padding()
+    }
+
+    func readout(_ label: String, _ bpm: Double?, _ color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text(label).font(.headline).foregroundColor(.secondary)
+            Text(bpm.map { String(format: "%.1f", $0) } ?? "–")
+                .font(.system(size: 60, weight: .bold, design: .rounded)).monospacedDigit()
+                .foregroundColor(color)
+        }
+    }
+
+    func big(_ title: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(.title.bold()).frame(maxWidth: .infinity, minHeight: 56)
+        }
+    }
+}
+
+/// Times are shown as you hear them, so they change with the tempo.
+struct SeekBar: View {
+    let player: Player
+    @ObservedObject var clock: Clock
+    let length: Double
+    let speed: Double
+
+    var body: some View {
+        HStack {
+            Text(clockText(clock.seconds / speed)).monospacedDigit()
+            Slider(value: Binding(get: { min(clock.seconds, length) }, set: { clock.seconds = $0 }),
+                   in: 0...length) { editing in
+                clock.dragging = editing
+                if !editing { player.seek(clock.seconds) }
+            }
+            Text(clockText(length / speed)).monospacedDigit()
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let player = Player()
+    func applicationDidFinishLaunching(_ note: Notification) {
+        NSApp.activate(ignoringOtherApps: true)
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [player] event in
+            // leave shortcuts and open-file panels alone
+            if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty { return event }
+            if NSApp.keyWindow is NSSavePanel || NSApp.keyWindow?.sheetParent != nil { return event }
+            if NSApp.keyWindow?.firstResponder is NSTextView {
+                // Return or Esc finishes typing, so space and arrows work again
+                if event.keyCode == 36 || event.keyCode == 53 {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                    return nil
+                }
+                return event
+            }
+            return player.key(event.keyCode) ? nil : event
+        }
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+}
+
+@main
+struct LoopKingApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    var body: some Scene {
+        WindowGroup("LoopKing") { ContentView(player: delegate.player) }
+    }
+}
