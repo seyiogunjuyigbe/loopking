@@ -12,6 +12,7 @@ struct Loop: Identifiable {
     let left: [Float]
     let right: [Float]
     let detected: Double
+    let peaks: [Float]     // waveform outline, 0...1
     var original: Double
     var target: Double
 }
@@ -83,7 +84,6 @@ final class Player: ObservableObject {
     private var timer: Timer?
     private let core = lp_create(Int32(sampleRate))!
     private var engine = AVAudioEngine()
-    private var taps: [Date] = []
     private var observer: NSObjectProtocol?
 
     init() {
@@ -264,8 +264,16 @@ final class Player: ObservableObject {
 
         var bpm = lp_detect_bpm(l, r, l.count, Int32(sampleRate))
         if bpm <= 0 { bpm = 100 }
+        // loudest sample in each of 600 slices, for the waveform
+        var peaks = [Float](repeating: 0, count: 600)
+        for i in 0..<l.count {
+            let k = i * 600 / l.count
+            peaks[k] = max(peaks[k], abs(l[i]), abs(r[i]))
+        }
+        let loudest = max(peaks.max() ?? 1, 0.001)
+        peaks = peaks.map { $0 / loudest }
         return Loop(name: url.deletingPathExtension().lastPathComponent, left: l, right: r,
-                    detected: bpm, original: bpm, target: bpm)
+                    detected: bpm, peaks: peaks, original: bpm, target: bpm)
     }
 
     func select(_ path: String) {
@@ -273,7 +281,6 @@ final class Player: ObservableObject {
         for (p, var l) in loops {
             l.original = l.detected; l.target = l.detected; loops[p] = l
         }
-        taps = []
         guard let loop = loops[path] else {
             status = failed[path].map { "Cannot open this file: \($0)" } ?? "Still loading, try again in a moment"
             return
@@ -312,21 +319,6 @@ final class Player: ObservableObject {
     }
     func resetTempo() { update { $0.target = $0.original } }
 
-    /// Corrections tell the app what the file's real tempo is. Speed goes back to normal.
-    func setOriginal(_ bpm: Double) {
-        update { $0.original = min(240, max(40, bpm)); $0.target = $0.original }
-    }
-    func tap() {
-        let now = Date()
-        if let last = taps.last, now.timeIntervalSince(last) > 2 { taps = [] }
-        taps.append(now)
-        taps = Array(taps.suffix(8))
-        if taps.count >= 4 {
-            let bpm = 60 * Double(taps.count - 1) / now.timeIntervalSince(taps[0])
-            setOriginal((bpm * 10).rounded() / 10)
-        }
-    }
-
     /// Arrow keys and space, so a page-turner pedal works.
     func key(_ code: UInt16) -> Bool {
         switch code {
@@ -349,11 +341,12 @@ struct ContentView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebar.frame(width: 300)
+            sidebar.frame(width: 320)
             Divider()
             controls
         }
-        .frame(minWidth: 820, minHeight: 480)
+        .frame(minWidth: 880, minHeight: 640)
+        .preferredColorScheme(.dark)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
             player.add(urls)
@@ -363,9 +356,9 @@ struct ContentView: View {
     var sidebar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Button("Open list…") { player.openList() }
+                Button { player.openList() } label: { Label("Open list", systemImage: "folder") }
                 Spacer()
-                Button("Save list…") { player.saveList() }.disabled(player.paths.isEmpty)
+                Button { player.saveList() } label: { Label("Save list", systemImage: "square.and.arrow.down") }.disabled(player.paths.isEmpty)
             }
             List(selection: Binding<String?>(get: { player.selected },
                                              set: { if let p = $0, p != player.selected { player.select(p) } })) {
@@ -373,9 +366,16 @@ struct ContentView: View {
                     .onMove { player.move($0, $1) }
             }
             .overlay(Group {
-                if player.paths.isEmpty { Text("Drop audio files here").foregroundColor(.secondary) }
+                if player.paths.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "music.note.list").font(.system(size: 40))
+                        Text("Drop audio files here")
+                    }.foregroundColor(.secondary)
+                }
             })
-            Button("Add loops…") { importing = true }
+            Button { importing = true } label: {
+                Label("Add loops", systemImage: "plus.circle.fill").frame(maxWidth: .infinity)
+            }.controlSize(.large)
         }
         .padding(10)
         .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
@@ -391,8 +391,9 @@ struct ContentView: View {
     func row(_ path: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
         HStack {
-            Image(systemName: "speaker.wave.2.fill")
-                .opacity(path == player.selected && player.playing ? 1 : 0)
+            Image(systemName: path == player.selected && player.playing ? "speaker.wave.2.fill" : "music.note")
+                .foregroundColor(path == player.selected ? .orange : .secondary)
+                .frame(width: 18)
             Text(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent).lineLimit(1)
             Spacer()
             if let loop = player.loops[path] {
@@ -415,6 +416,7 @@ struct ContentView: View {
         VStack(spacing: 14) {
             HStack {
                 Spacer()
+                Image(systemName: "hifispeaker.fill").foregroundColor(.secondary)
                 Picker("Output", selection: $player.deviceChoice) {
                     Text("System default").tag(AudioDeviceID(0))
                     ForEach(player.devices) { Text($0.name).tag($0.id) }
@@ -425,31 +427,32 @@ struct ContentView: View {
             if let path = player.selected, let note = player.notes[path], !note.isEmpty {
                 Text(note).font(.title3).foregroundColor(.orange).multilineTextAlignment(.center)
             }
-            HStack(spacing: 48) {
-                readout("DETECTED (FILE) BPM", player.current?.original, .orange)
-                readout("PLAYING BPM", player.current?.target, .primary)
-            }
-            HStack {
-                Text("Wrong detection?").foregroundColor(.secondary)
-                Button("½") { if let c = player.current { player.setOriginal(c.original / 2) } }
-                Button("×2") { if let c = player.current { player.setOriginal(c.original * 2) } }
-                Button("−0.1") { if let c = player.current { player.setOriginal(c.original - 0.1) } }
-                Button("+0.1") { if let c = player.current { player.setOriginal(c.original + 0.1) } }
-                Button("Tap") { player.tap() }
+            VStack(spacing: 2) {
+                readout("BPM", player.current?.target, .primary)
+                Text(player.current.map { String(format: "Detected tempo: %.0f BPM", $0.original) } ?? " ")
+                    .font(.title3).foregroundColor(.orange)
             }
             if let loop = player.current {
                 SeekBar(player: player, clock: player.clock,
                         length: Double(loop.left.count) / sampleRate,
+                        peaks: loop.peaks,
                         speed: loop.target / loop.original)
             }
-            HStack {
-                big("−5") { player.step(-5) }
-                big("−1") { player.step(-1) }
-                big(player.playing ? "Stop" : "Play") { player.toggle() }
-                big("+1") { player.step(1) }
-                big("+5") { player.step(5) }
+            HStack(spacing: 22) {
+                round("chevron.left.2", "5 BPM") { player.step(-5) }
+                round("minus", "1 BPM") { player.step(-1) }
+                Button { player.toggle() } label: {
+                    Image(systemName: player.playing ? "stop.fill" : "play.fill")
+                        .font(.system(size: 38, weight: .bold))
+                        .foregroundColor(.black)
+                        .frame(width: 100, height: 100)
+                        .background(Circle().fill(Color.orange))
+                        .contentShape(Circle())
+                }.buttonStyle(.plain)
+                round("plus", "1 BPM") { player.step(1) }
+                round("chevron.right.2", "5 BPM") { player.step(5) }
             }
-            Button("Reset speed") { player.resetTempo() }
+            Button { player.resetTempo() } label: { Label("Reset speed", systemImage: "arrow.counterclockwise") }
             Text(player.status).foregroundColor(.red).font(.caption)
         }
         .padding()
@@ -464,29 +467,60 @@ struct ContentView: View {
         }
     }
 
-    func big(_ title: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title).font(.title.bold()).frame(maxWidth: .infinity, minHeight: 56)
+    func round(_ symbol: String, _ caption: String, _ action: @escaping () -> Void) -> some View {
+        VStack(spacing: 6) {
+            Button(action: action) {
+                Image(systemName: symbol)
+                    .font(.system(size: 24, weight: .bold))
+                    .frame(width: 66, height: 66)
+                    .background(Circle().fill(Color.gray.opacity(0.25)))
+                    .contentShape(Circle())
+            }.buttonStyle(.plain)
+            Text(caption).font(.caption).foregroundColor(.secondary)
         }
     }
 }
 
+/// Waveform with the played part lit. Click or drag to jump.
 /// Times are shown as you hear them, so they change with the tempo.
 struct SeekBar: View {
     let player: Player
     @ObservedObject var clock: Clock
     let length: Double
+    let peaks: [Float]
     let speed: Double
 
     var body: some View {
-        HStack {
-            Text(clockText(clock.seconds / speed)).monospacedDigit()
-            Slider(value: Binding(get: { min(clock.seconds, length) }, set: { clock.seconds = $0 }),
-                   in: 0...length) { editing in
-                clock.dragging = editing
-                if !editing { player.seek(clock.seconds) }
+        VStack(spacing: 4) {
+            GeometryReader { geo in
+                Canvas { context, size in
+                    let played = CGFloat(min(clock.seconds / length, 1)) * size.width
+                    let step = size.width / CGFloat(peaks.count)
+                    for (i, peak) in peaks.enumerated() {
+                        let x = CGFloat(i) * step
+                        let h = max(2, CGFloat(peak) * size.height)
+                        let bar = CGRect(x: x, y: (size.height - h) / 2, width: max(1, step * 0.7), height: h)
+                        context.fill(Path(bar), with: .color(x < played ? .orange : .gray.opacity(0.4)))
+                    }
+                    context.fill(Path(CGRect(x: played - 1, y: 0, width: 2, height: size.height)), with: .color(.white))
+                }
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        clock.dragging = true
+                        clock.seconds = length * Double(min(max(drag.location.x / geo.size.width, 0), 1))
+                    }
+                    .onEnded { _ in
+                        clock.dragging = false
+                        player.seek(min(clock.seconds, length - 0.01))
+                    })
             }
-            Text(clockText(length / speed)).monospacedDigit()
+            .frame(height: 90)
+            HStack {
+                Text(clockText(clock.seconds / speed)).monospacedDigit()
+                Spacer()
+                Text(clockText(length / speed)).monospacedDigit()
+            }.foregroundColor(.secondary)
         }
     }
 }

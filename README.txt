@@ -1,4 +1,5 @@
 LoopKing
+Version 1.1
 Loop an audio file on stage and change its tempo live without changing pitch.
 
 Install
