@@ -1,5 +1,5 @@
 LoopKing
-Version 1.3
+Version 1.4
 Loop an audio file on stage and change its tempo live without changing pitch.
 
 Install
@@ -11,6 +11,7 @@ Install
 Keys
 Space play/stop, up/down or +/- 1 BPM (no shift needed), left/right 5 BPM.
 Click a loop to open it, double-click to play it.
+Click the big tempo to type one (40 to 240), then press Return. Esc cancels.
 
 Licence
 Copyright (C) 2026 Seyi Ogunjuyigbe.

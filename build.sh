@@ -34,7 +34,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>local.loopking</string>
 <key>CFBundleName</key><string>LoopKing</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
-<key>CFBundleShortVersionString</key><string>1.3</string>
+<key>CFBundleShortVersionString</key><string>1.4</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
@@ -45,7 +45,8 @@ codesign --force --sign - "$APP"
 # What to hand out: the app and its source, side by side (the GPL asks for both)
 rm -rf dist && mkdir dist
 ditto -c -k --keepParent "$APP" dist/LoopKing-app.zip
-zip -qr dist/LoopKing-source.zip App.swift core.cpp core.h build.sh icon.png README.txt LICENSE third_party docs
+zip -qr dist/LoopKing-source.zip App.swift core.cpp core.h build.sh icon.png README.txt LICENSE third_party docs windows \
+  -x 'windows/*/bin/*' 'windows/*/obj/*' 'windows/native/*' 'windows/obj/*' 'windows/dist/*' '*.DS_Store'
 rm -rf "$WORK"
 echo "Built $PWD/$APP"
 echo "Share both files in $PWD/dist"

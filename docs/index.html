@@ -24,6 +24,7 @@
   li{margin:6px 0}
   kbd{background:#26262d;border-radius:6px;padding:1px 8px;font:14px ui-monospace,monospace}
   a{color:#ff941f}
+  video{display:block;width:100%;aspect-ratio:16/9;margin-top:40px;border-radius:14px;background:#000}
   footer{margin-top:64px;border-top:1px solid #26262d;padding-top:20px}
 </style>
 </head>
@@ -37,9 +38,11 @@
     <p class="small">Free and open source. macOS 12 or later, Apple silicon and Intel.</p>
   </header>
 
+  <video controls playsinline preload="none" poster="intro.jpg" src="intro.mp4" aria-label="LoopKing in 30 seconds"></video>
+
   <h2>Made for the band leader</h2>
   <div class="grid">
-    <div class="card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg><b>Tempo on a button</b>Step 1 or 5 BPM at a time. It glides to the new speed.</div>
+    <div class="card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg><b>Tempo on a button</b>Step 1 or 5 BPM at a time. Or click the number and type one. It glides to the new speed.</div>
     <div class="card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h3l3-8 4 16 3-8h5"/></svg><b>Reads the tempo</b>Shows a rough BPM for each loop, worked out from the audio.</div>
     <div class="card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg><b>Your set on one side</b>Drag files in, reorder them, add notes and save the list.</div>
     <div class="card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4zM17 8a6 6 0 0 1 0 8"/></svg><b>Choose the output</b>Send audio to any output device on your Mac.</div>
@@ -57,7 +60,7 @@
 
   <footer class="small">
     © 2026 Seyi Ogunjuyigbe. GPL v2 or later, with no warranty. Uses the Rubber Band Library.
-    <a id="source" href="#">Source code</a>
+    <a id="source" href="#">Source code</a> &middot; <a id="older" href="#">Older versions</a>
   </footer>
 </main>
 <script>
@@ -67,6 +70,7 @@
     var base = 'https://github.com/' + user + '/' + repo;
     document.getElementById('download').href = base + '/releases/latest/download/LoopKing-app.zip';
     document.getElementById('source').href = base;
+    document.getElementById('older').href = base + '/releases';
   }
 </script>
 </body>
