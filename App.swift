@@ -387,50 +387,65 @@ final class Player: ObservableObject {
 
 // MARK: - Screen
 
+extension Color {
+    static let stage = Color(red: 0.055, green: 0.055, blue: 0.065)
+    static let side = Color(red: 0.09, green: 0.09, blue: 0.105)
+    static let raised = Color.white.opacity(0.08)
+    static let hot = Color(red: 1.0, green: 0.58, blue: 0.12)
+}
+
+/// Gives a little when pressed, so a tap is felt without looking.
+struct Press: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.93 : 1)
+            .brightness(configuration.isPressed ? 0.12 : 0)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+    }
+}
+
+/// Turns off the system highlight and background of the list, which draws its own.
+struct PlainSelection: NSViewRepresentable {
+    final class Probe: NSView {
+        override func viewDidMoveToWindow() { DispatchQueue.main.async { [weak self] in self?.apply() } }
+        func apply() {
+            var v: NSView? = self
+            while let x = v, !(x is NSTableView) { v = x.superview }
+            guard let table = v as? NSTableView else { return }
+            table.selectionHighlightStyle = .none
+            table.backgroundColor = .clear
+            table.enclosingScrollView?.drawsBackground = false
+        }
+    }
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) { view.apply() }
+}
+
+extension View {
+    @ViewBuilder func noSeparator() -> some View {
+        if #available(macOS 13, *) { listRowSeparator(.hidden) } else { self }
+    }
+}
+
+func bpmText(_ bpm: Double) -> String {
+    let s = String(format: "%.1f", bpm)
+    return s.hasSuffix(".0") ? String(s.dropLast(2)) : s
+}
+
 struct ContentView: View {
     @ObservedObject var player: Player
     @State private var importing = false
+    @State private var dropping = false
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebar.frame(width: 320)
-            Divider()
-            controls
+            sidebar.frame(width: 320).background(Color.side.ignoresSafeArea())
+            controls.background(backdrop.ignoresSafeArea())
         }
         .frame(minWidth: 880, minHeight: 640)
-        .preferredColorScheme(.dark)
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result else { return }
-            player.add(urls)
-        }
-    }
-
-    var sidebar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button { player.openList() } label: { Label("Open list", systemImage: "folder") }
-                Spacer()
-                Button { player.saveList() } label: { Label("Save list", systemImage: "square.and.arrow.down") }.disabled(player.paths.isEmpty)
-            }
-            List(selection: Binding<String?>(get: { player.waiting ?? player.selected },
-                                             set: { if let p = $0 { player.open(p, play: false) } })) {
-                ForEach(player.paths, id: \.self) { path in row(path).tag(path) }
-                    .onMove { player.move($0, $1) }
-            }
-            .overlay(Group {
-                if player.paths.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "music.note.list").font(.system(size: 40))
-                        Text("Drop audio files here")
-                    }.foregroundColor(.secondary)
-                }
-            })
-            Button { importing = true } label: {
-                Label("Add loops", systemImage: "plus.circle.fill").frame(maxWidth: .infinity)
-            }.controlSize(.large)
-        }
-        .padding(10)
-        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.hot, lineWidth: 3)
+            .opacity(dropping ? 1 : 0).ignoresSafeArea().allowsHitTesting(false))
+        .onDrop(of: [UTType.fileURL], isTargeted: $dropping) { providers in
             for p in providers {
                 _ = p.loadObject(ofClass: URL.self) { url, _ in
                     if let url = url { DispatchQueue.main.async { player.add([url]) } }
@@ -438,111 +453,213 @@ struct ContentView: View {
             }
             return true
         }
+        .preferredColorScheme(.dark)
+        .tint(.hot)
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result else { return }
+            player.add(urls)
+        }
+    }
+
+    /// Glows while playing, so the state reads at a glance.
+    var backdrop: some View {
+        ZStack {
+            Color.stage
+            RadialGradient(colors: [Color.hot.opacity(0.18), .clear], center: .center, startRadius: 0, endRadius: 460)
+                .opacity(player.playing ? 1 : 0)
+                .animation(.easeOut(duration: 0.35), value: player.playing)
+        }
+    }
+
+    // MARK: List
+
+    var sidebar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                small("Open list", "folder") { player.openList() }
+                small("Save list", "square.and.arrow.down") { player.saveList() }
+                    .disabled(player.paths.isEmpty).opacity(player.paths.isEmpty ? 0.4 : 1)
+            }
+            if player.paths.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "waveform").font(.system(size: 44, weight: .semibold)).foregroundColor(.hot)
+                    Text("Drop audio files here").font(.headline).foregroundColor(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                list
+            }
+            Button { importing = true } label: {
+                Label("Add loops", systemImage: "plus").font(.headline).foregroundColor(.hot)
+                    .frame(maxWidth: .infinity).frame(height: 42)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.hot.opacity(0.15)))
+                    .contentShape(Rectangle())
+            }.buttonStyle(Press()).focusable(false)
+        }
+        .padding(12)
+    }
+
+    var list: some View {
+        List(selection: Binding<String?>(get: { player.waiting ?? player.selected },
+                                         set: { if let p = $0 { player.open(p, play: false) } })) {
+            ForEach(player.paths, id: \.self) { path in
+                row(path).tag(path).background(PlainSelection()).listRowBackground(rowBack(path)).noSeparator()
+            }
+            .onMove { player.move($0, $1) }
+        }
+        .listStyle(.plain)
+        .padding(.horizontal, -10)
+    }
+
+    func small(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol).font(.callout.weight(.medium))
+                .frame(maxWidth: .infinity).frame(height: 30)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.raised))
+                .contentShape(Rectangle())
+        }.buttonStyle(Press()).focusable(false)
+    }
+
+    func rowBack(_ path: String) -> some View {
+        let on = path == (player.waiting ?? player.selected)
+        return RoundedRectangle(cornerRadius: 10)
+            .fill(on ? Color.hot.opacity(0.18) : .clear)
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.hot.opacity(on ? 0.7 : 0)))
+            .padding(.horizontal, 10).padding(.vertical, 1)
     }
 
     func row(_ path: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-        HStack {
-            Image(systemName: path == player.selected && player.playing ? "speaker.wave.2.fill" : "music.note")
-                .foregroundColor(path == player.selected ? .orange : .secondary)
-                .frame(width: 18)
-            Text(fileName(path)).lineLimit(1)
-            Spacer()
-            if let loop = player.loops[path] {
-                Text("\(String(format: "%.0f", loop.target)) · \(clockText(Double(loop.left.count) / sampleRate * loop.original / loop.target))")
-                    .foregroundColor(.secondary).monospacedDigit()
-            } else {
-                if player.failed[path] == nil {
+        let open = path == player.selected
+        let noted = !(player.notes[path] ?? "").isEmpty
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Image(systemName: open && player.playing ? "speaker.wave.2.fill" : "music.note")
+                    .foregroundColor(open ? .hot : .secondary)
+                    .frame(width: 18)
+                Text(fileName(path)).font(.system(size: 14, weight: .semibold)).foregroundColor(.primary).lineLimit(1)
+                Spacer()
+                if let loop = player.loops[path] {
+                    Text("\(String(format: "%.0f", loop.target)) · \(clockText(Double(loop.left.count) / sampleRate * loop.original / loop.target))")
+                        .foregroundColor(open ? .hot : .secondary).monospacedDigit()
+                } else if player.failed[path] == nil {
                     LoadingBar(loading: player.loading, path: path).frame(width: 90)
                 } else {
-                    Text("can't open").foregroundColor(.secondary)
+                    Text("can't open").foregroundColor(.red)
                 }
             }
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture(count: 2).onEnded { player.open(path, play: true) })
+            HStack {
+                Image(systemName: "square.and.pencil").font(.system(size: 11))
+                    .foregroundColor(noted ? .hot : .secondary).frame(width: 18)
+                TextField("Add note", text: Binding(get: { player.notes[path] ?? "" },
+                                                    set: { player.notes[path] = $0 }))
+                    .textFieldStyle(.plain).font(.system(size: 13, weight: .medium))
+                    .foregroundColor(noted ? .hot : .secondary)
+            }
         }
-        .contentShape(Rectangle())
-        .simultaneousGesture(TapGesture(count: 2).onEnded { player.open(path, play: true) })
-            TextField("Add note", text: Binding(get: { player.notes[path] ?? "" },
-                                                set: { player.notes[path] = $0 }))
-                .textFieldStyle(.plain).font(.caption).foregroundColor(.secondary)
-                .padding(.leading, 24)
-        }
-        .padding(.vertical, 4)
+        .padding(.vertical, 6).padding(.horizontal, 10)
         .contextMenu { Button("Remove from list") { player.remove(path) } }
     }
 
+    // MARK: Player
+
     var controls: some View {
-        VStack(spacing: 14) {
+        let loop = player.current
+        return VStack(spacing: 12) {
             HStack {
                 Spacer()
                 Image(systemName: "hifispeaker.fill").foregroundColor(.secondary)
                 Picker("Output", selection: $player.deviceChoice) {
                     Text("System default").tag(AudioDeviceID(0))
                     ForEach(player.devices) { Text($0.name).tag($0.id) }
-                }.frame(maxWidth: 280)
+                }.labelsHidden().frame(maxWidth: 240).focusable(false)
             }
-            Spacer()
-            Text(player.current?.name ?? player.waiting.map(fileName) ?? "Pick a loop").font(.title2).lineLimit(1)
+            Spacer(minLength: 0)
+            Text(loop?.name ?? player.waiting.map(fileName) ?? "Pick a loop")
+                .font(.system(size: 26, weight: .bold)).lineLimit(1)
+                .foregroundColor(loop == nil ? .secondary : .primary)
             if let path = player.selected, let note = player.notes[path], !note.isEmpty {
-                Text(note).font(.title3).foregroundColor(.orange).multilineTextAlignment(.center)
+                Text(note).font(.system(size: 20, weight: .semibold)).foregroundColor(.hot)
+                    .multilineTextAlignment(.center).lineLimit(3)
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.hot.opacity(0.14)))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.hot.opacity(0.45)))
             }
-            VStack(spacing: 2) {
-                readout("BPM", player.current?.target, .primary)
-                Text(player.current.map { String(format: "Detected tempo: %.0f BPM", $0.original) } ?? " ")
-                    .font(.title3).foregroundColor(.orange)
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(loop.map { bpmText($0.target) } ?? "–")
+                    .font(.system(size: 84, weight: .heavy, design: .rounded)).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.5)
+                    .foregroundColor(loop == nil ? Color.white.opacity(0.15) : .white)
+                Text("BPM").font(.system(size: 18, weight: .bold, design: .rounded)).foregroundColor(.secondary)
             }
-            if let loop = player.current {
+            .frame(height: 86)
+            tempoLine(loop).frame(height: 30)
+            if let loop = loop {
                 SeekBar(player: player, clock: player.clock,
                         length: Double(loop.left.count) / sampleRate,
                         peaks: loop.peaks,
                         speed: loop.target / loop.original)
+                    .padding(.horizontal, 12)
             }
-            HStack(spacing: 22) {
-                round("chevron.left.2", "5 BPM") { player.step(-5) }
-                round("minus", "1 BPM") { player.step(-1) }
+            Spacer(minLength: 0)
+            HStack(spacing: 16) {
+                step("−5", -5)
+                step("−1", -1)
                 Button { player.toggle() } label: {
                     Image(systemName: player.playing ? "stop.fill" : "play.fill")
-                        .font(.system(size: 38, weight: .bold))
+                        .font(.system(size: 42, weight: .bold))
                         .foregroundColor(.black)
-                        .frame(width: 100, height: 100)
-                        .background(Circle().fill(Color.orange))
+                        .frame(width: 108, height: 108)
+                        .background(Circle().fill(LinearGradient(colors: [Color(red: 1, green: 0.72, blue: 0.25), .hot],
+                                                                 startPoint: .top, endPoint: .bottom)))
+                        .shadow(color: Color.hot.opacity(player.playing ? 0.6 : 0), radius: 22)
                         .contentShape(Circle())
-                }.buttonStyle(.plain)
-                round("plus", "1 BPM") { player.step(1) }
-                round("chevron.right.2", "5 BPM") { player.step(5) }
+                }
+                .buttonStyle(Press()).focusable(false).padding(.horizontal, 8)
+                .accessibilityLabel(player.playing ? "Stop" : "Play")
+                step("+1", 1)
+                step("+5", 5)
             }
-            Button { player.resetTempo() } label: { Label("Reset speed", systemImage: "arrow.counterclockwise") }
+            .opacity(loop == nil && player.waiting == nil ? 0.35 : 1)
             if let path = player.waiting {
                 HStack(spacing: 8) {
                     Text("Loading \(fileName(path))").lineLimit(1).foregroundColor(.secondary)
                     LoadingBar(loading: player.loading, path: path).frame(width: 160)
                 }.font(.caption).frame(height: 16)
             } else {
-                Text(player.status).foregroundColor(.red).font(.caption).frame(height: 16)
+                Text(player.status).foregroundColor(.red).font(.callout).lineLimit(1).frame(height: 16)
             }
         }
-        .padding()
+        .padding(16)
     }
 
-    func readout(_ label: String, _ bpm: Double?, _ color: Color) -> some View {
-        VStack(spacing: 2) {
-            Text(label).font(.headline).foregroundColor(.secondary)
-            Text(bpm.map { String(format: "%.1f", $0) } ?? "–")
-                .font(.system(size: 60, weight: .bold, design: .rounded)).monospacedDigit()
-                .foregroundColor(color)
-        }
+    /// Detected tempo, and a way back to it once the tempo has been moved.
+    func tempoLine(_ loop: Loop?) -> some View {
+        HStack(spacing: 12) {
+            if let loop = loop {
+                Text("Detected tempo \(bpmText(loop.original))").foregroundColor(.secondary)
+                if abs(loop.target - loop.original) > 0.001 {
+                    Button { player.resetTempo() } label: {
+                        Label("Reset speed", systemImage: "arrow.counterclockwise").foregroundColor(.hot)
+                            .padding(.horizontal, 12).frame(height: 28)
+                            .background(Capsule().fill(Color.hot.opacity(0.15)))
+                            .contentShape(Capsule())
+                    }.buttonStyle(Press()).focusable(false)
+                }
+            }
+        }.font(.callout.weight(.medium))
     }
 
-    func round(_ symbol: String, _ caption: String, _ action: @escaping () -> Void) -> some View {
-        VStack(spacing: 6) {
-            Button(action: action) {
-                Image(systemName: symbol)
-                    .font(.system(size: 24, weight: .bold))
-                    .frame(width: 66, height: 66)
-                    .background(Circle().fill(Color.gray.opacity(0.25)))
-                    .contentShape(Circle())
-            }.buttonStyle(.plain)
-            Text(caption).font(.caption).foregroundColor(.secondary)
+    func step(_ title: String, _ delta: Double) -> some View {
+        Button { player.step(delta) } label: {
+            Text(title).font(.system(size: 26, weight: .bold, design: .rounded)).foregroundColor(.white)
+                .frame(width: 76, height: 76)
+                .background(Circle().fill(Color.raised))
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.1)))
+                .contentShape(Circle())
         }
+        .buttonStyle(Press()).focusable(false)
+        .accessibilityLabel("\(delta > 0 ? "Faster" : "Slower") by \(Int(abs(delta))) BPM")
     }
 }
 
@@ -558,7 +675,7 @@ struct LoadingBar: View {
     var body: some View {
         if loading.path == path {
             HStack(spacing: 6) {
-                ProgressView(value: loading.fraction).controlSize(.small).tint(.orange)
+                ProgressView(value: loading.fraction).controlSize(.small).tint(.hot)
                 Text("\(Int(loading.fraction * 100))%").font(.caption).foregroundColor(.secondary)
                     .monospacedDigit().frame(width: 32, alignment: .trailing)
             }
@@ -582,13 +699,19 @@ struct SeekBar: View {
             GeometryReader { geo in
                 Canvas { context, size in
                     let played = CGFloat(min(clock.seconds / length, 1)) * size.width
-                    let step = size.width / CGFloat(peaks.count)
-                    for (i, peak) in peaks.enumerated() {
+                    let count = max(1, min(peaks.count, Int(size.width / 5)))
+                    let step = size.width / CGFloat(count)
+                    var before = Path(), after = Path()
+                    for i in 0..<count {
+                        let slice = peaks[(i * peaks.count / count)..<((i + 1) * peaks.count / count)]
                         let x = CGFloat(i) * step
-                        let h = max(2, CGFloat(peak) * size.height)
-                        let bar = CGRect(x: x, y: (size.height - h) / 2, width: max(1, step * 0.7), height: h)
-                        context.fill(Path(bar), with: .color(x < played ? .orange : .gray.opacity(0.4)))
+                        let h = max(3, CGFloat(slice.max() ?? 0) * size.height)
+                        let bar = CGRect(x: x, y: (size.height - h) / 2, width: 3, height: h)
+                        if x < played { before.addRoundedRect(in: bar, cornerSize: CGSize(width: 1.5, height: 1.5)) }
+                        else { after.addRoundedRect(in: bar, cornerSize: CGSize(width: 1.5, height: 1.5)) }
                     }
+                    context.fill(after, with: .color(.white.opacity(0.22)))
+                    context.fill(before, with: .color(.hot))
                     context.fill(Path(CGRect(x: played - 1, y: 0, width: 2, height: size.height)), with: .color(.white))
                 }
                 .contentShape(Rectangle())
@@ -602,12 +725,12 @@ struct SeekBar: View {
                         player.seek(min(clock.seconds, length - 0.01))
                     })
             }
-            .frame(height: 90)
+            .frame(height: 100)
             HStack {
                 Text(clockText(clock.seconds / speed)).monospacedDigit()
                 Spacer()
                 Text(clockText(length / speed)).monospacedDigit()
-            }.foregroundColor(.secondary)
+            }.font(.system(size: 15, weight: .semibold, design: .rounded)).foregroundColor(.secondary)
         }
     }
 }
@@ -639,5 +762,6 @@ struct LoopKingApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     var body: some Scene {
         WindowGroup("LoopKing") { ContentView(player: delegate.player) }
+            .windowStyle(.hiddenTitleBar)
     }
 }
