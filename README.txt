@@ -1,5 +1,5 @@
 LoopKing
-Version 1.1
+Version 1.2
 Loop an audio file on stage and change its tempo live without changing pitch.
 
 Install
@@ -9,7 +9,8 @@ Install
    (On older macOS: right-click the app and choose Open.)
 
 Keys
-Space play/stop, up/down 1 BPM, left/right 5 BPM.
+Space play/stop, up/down or +/- 1 BPM (no shift needed), left/right 5 BPM.
+Click a loop to open it, double-click to play it.
 
 Licence
 Copyright (C) 2026 Seyi Ogunjuyigbe.

@@ -198,7 +198,8 @@ double lp_detect_bpm(const float *l, const float *r, long frames, int sr) {
     std::vector<double> ac(maxLag + 1, 0.0);
     for (long lag = 0; lag <= maxLag; lag++) {   // circular: the file is a loop
         double s = 0;
-        for (long i = 0; i < n; i++) s += env[i] * env[(i + lag) % n];
+        for (long i = 0; i < n - lag; i++) s += env[i] * env[i + lag];
+        for (long i = n - lag; i < n; i++) s += env[i] * env[i + lag - n];
         ac[lag] = s / n;
     }
     auto at = [&](double x) {

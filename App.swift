@@ -23,6 +23,12 @@ final class Clock: ObservableObject {
     var dragging = false
 }
 
+/// The file being read. Kept apart from Player for the same reason.
+final class Loading: ObservableObject {
+    @Published var path: String?
+    @Published var fraction = 0.0
+}
+
 func clockText(_ s: Double) -> String { String(format: "%d:%02d", Int(s) / 60, Int(s) % 60) }
 
 struct OutputDevice: Identifiable, Hashable {
@@ -74,7 +80,9 @@ final class Player: ObservableObject {
     @Published var failed: [String: String] = [:]
     @Published var selected: String?                // path of the loop in the player
     private let decoder = DispatchQueue(label: "decode", qos: .userInitiated)
-    private var pending = Set<String>()
+    let loading = Loading()
+    @Published var waiting: String?                 // picked while still loading: opens when ready
+    private var playWhenReady = false
     @Published var playing = false
     @Published var devices: [OutputDevice] = []
     @Published var deviceChoice: AudioDeviceID = 0 { didSet { restartEngine() } }   // 0 = system default
@@ -158,6 +166,7 @@ final class Player: ObservableObject {
     func remove(_ path: String) {
         paths.removeAll { $0 == path }
         notes[path] = nil
+        if waiting == path { waiting = nil }
         release()
     }
     func move(_ from: IndexSet, _ to: Int) { paths.move(fromOffsets: from, toOffset: to) }
@@ -189,6 +198,7 @@ final class Player: ObservableObject {
         }
         paths = []
         notes = [:]
+        waiting = nil
         let entries = text.split(separator: "\n").map {
             $0.split(separator: "\t", maxSplits: 1).map(String.init)
         }
@@ -202,56 +212,77 @@ final class Player: ObservableObject {
         loops = loops.filter { keep.contains($0.key) || $0.key == selected }
     }
 
-    /// Reads the current event's files in the background so selecting one is instant.
+    /// Reads the listed files in the background, one at a time, so selecting one is instant.
+    /// A file picked before it is ready goes next.
     private func preload() {
         release()
-        for path in paths where loops[path] == nil && !pending.contains(path) {
-            pending.insert(path)
-            decoder.async { [weak self] in
-                guard let self = self else { return }
-                let result = Result { try self.decode(URL(fileURLWithPath: path)) }
-                DispatchQueue.main.async {
-                    self.pending.remove(path)
-                    defer { self.release() }   // the list may have changed while reading
-                    switch result {
-                    case .success(let loop):
-                        self.loops[path] = loop
-                        self.failed[path] = nil
-                    case .failure(let error):
-                        self.failed[path] = error.localizedDescription
-                    }
+        guard loading.path == nil else { return }
+        func unread(_ p: String) -> Bool { loops[p] == nil && failed[p] == nil }
+        guard let path = waiting.flatMap({ unread($0) ? $0 : nil }) ?? paths.first(where: unread) else { return }
+        loading.fraction = 0
+        loading.path = path
+        decoder.async { [weak self] in
+            guard let self = self else { return }
+            let result = Result {
+                try self.decode(URL(fileURLWithPath: path)) { f in
+                    DispatchQueue.main.async { self.loading.fraction = f }
                 }
+            }
+            DispatchQueue.main.async {
+                self.loading.path = nil
+                // the list may have changed while reading
+                if self.paths.contains(path) {
+                    switch result {
+                    case .success(let loop): self.loops[path] = loop
+                    case .failure(let error): self.failed[path] = error.localizedDescription
+                    }
+                    if self.waiting == path { self.open(path, play: self.playWhenReady) }
+                }
+                self.preload()
             }
         }
     }
 
-    private func decode(_ url: URL) throws -> Loop {
+    private func decode(_ url: URL, progress: (Double) -> Void) throws -> Loop {
         func fail(_ m: String) -> NSError { NSError(domain: "LoopKing", code: 1, userInfo: [NSLocalizedDescriptionKey: m]) }
         let file = try AVAudioFile(forReading: url)
         let inFormat = file.processingFormat
-        guard let input = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: AVAudioFrameCount(file.length)) else {
-            throw fail("empty file")
-        }
-        try file.read(into: input)
+        if file.length <= 0 { throw fail("empty file") }
         let channels = min(inFormat.channelCount, 2)
         let outFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: channels)!
-        let capacity = AVAudioFrameCount(Double(input.frameLength) * sampleRate / inFormat.sampleRate) + 4096
+        let chunk = AVAudioFrameCount(65536)
         guard let converter = AVAudioConverter(from: inFormat, to: outFormat),
-              let output = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else {
+              let input = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: chunk),
+              let output = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: chunk) else {
             throw fail("unsupported format")
         }
-        var given = false
-        var error: NSError?
-        converter.convert(to: output, error: &error) { _, status in
-            if given { status.pointee = .endOfStream; return nil }
-            given = true
-            status.pointee = .haveData
-            return input
+        var l: [Float] = [], r: [Float] = []
+        let expected = Int(Double(file.length) * sampleRate / inFormat.sampleRate) + 4096
+        l.reserveCapacity(expected); r.reserveCapacity(expected)
+        var readError: Error?
+        var shown = 0.0
+        while true {
+            var error: NSError?
+            let state = converter.convert(to: output, error: &error) { _, status in
+                do {
+                    if file.framePosition < file.length {
+                        try file.read(into: input, frameCount: chunk)
+                        if input.frameLength > 0 { status.pointee = .haveData; return input }
+                    }
+                } catch { readError = error }
+                status.pointee = .endOfStream
+                return nil
+            }
+            if let e = readError ?? error { throw e }
+            let got = Int(output.frameLength)
+            l.append(contentsOf: UnsafeBufferPointer(start: output.floatChannelData![0], count: got))
+            r.append(contentsOf: UnsafeBufferPointer(start: output.floatChannelData![channels > 1 ? 1 : 0], count: got))
+            // the last quarter is tempo detection and the waveform
+            let now = 0.75 * Double(file.framePosition) / Double(file.length)
+            if now - shown >= 0.01 { shown = now; progress(now) }
+            if state == .endOfStream || state == .error || got == 0 { break }
         }
-        if let e = error { throw e }
-        let n = Int(output.frameLength)
-        var l = Array(UnsafeBufferPointer(start: output.floatChannelData![0], count: n))
-        var r = channels > 1 ? Array(UnsafeBufferPointer(start: output.floatChannelData![1], count: n)) : l
+        let n = l.count
 
         // Trim encoder padding only: near-silence, at most 100 ms per end.
         let limit = Int(sampleRate / 10)
@@ -276,17 +307,29 @@ final class Player: ObservableObject {
                     detected: bpm, peaks: peaks, original: bpm, target: bpm)
     }
 
-    func select(_ path: String) {
+    /// Click opens, double-click also plays. If the file is still loading this happens when it is ready,
+    /// and whatever is playing carries on until then.
+    func open(_ path: String, play: Bool) {
+        NSApp.keyWindow?.makeFirstResponder(nil)    // hand the keys back to playback
+        waiting = nil
+        if loops[path] == nil {
+            if let reason = failed[path] { status = "Cannot open this file: \(reason)"; return }
+            status = ""
+            waiting = path
+            playWhenReady = play
+            return
+        }
+        if path != selected { select(path) }
+        if play && !playing { toggle() }
+    }
+
+    private func select(_ path: String) {
         // every load starts fresh: detected tempo, normal speed, from the top
         for (p, var l) in loops {
             l.original = l.detected; l.target = l.detected; loops[p] = l
         }
-        guard let loop = loops[path] else {
-            status = failed[path].map { "Cannot open this file: \($0)" } ?? "Still loading, try again in a moment"
-            return
-        }
+        guard let loop = loops[path] else { return }
         status = ""
-        NSApp.keyWindow?.makeFirstResponder(nil)    // hand the keys back to playback
         selected = path
         release()
         let resume = playing
@@ -301,8 +344,12 @@ final class Player: ObservableObject {
     }
 
     func toggle() {
-        guard current != nil else { return }
+        guard current != nil else {
+            if waiting != nil { playWhenReady = true }
+            return
+        }
         playing.toggle()
+        if !playing { playWhenReady = false }      // stop means stop, also for a loop still loading
         if playing { lp_play(core) } else { lp_stop(core) }
     }
 
@@ -319,9 +366,14 @@ final class Player: ObservableObject {
     }
     func resetTempo() { update { $0.target = $0.original } }
 
-    /// Arrow keys and space, so a page-turner pedal works.
-    func key(_ code: UInt16) -> Bool {
-        switch code {
+    /// Arrow keys and space, so a page-turner pedal works. Plus and minus need no shift.
+    func key(_ event: NSEvent) -> Bool {
+        switch event.charactersIgnoringModifiers {
+        case "=", "+": step(1); return true
+        case "-", "_": step(-1); return true
+        default: break
+        }
+        switch event.keyCode {
         case 49: toggle()          // space
         case 126: step(1)          // up
         case 125: step(-1)         // down
@@ -360,8 +412,8 @@ struct ContentView: View {
                 Spacer()
                 Button { player.saveList() } label: { Label("Save list", systemImage: "square.and.arrow.down") }.disabled(player.paths.isEmpty)
             }
-            List(selection: Binding<String?>(get: { player.selected },
-                                             set: { if let p = $0, p != player.selected { player.select(p) } })) {
+            List(selection: Binding<String?>(get: { player.waiting ?? player.selected },
+                                             set: { if let p = $0 { player.open(p, play: false) } })) {
                 ForEach(player.paths, id: \.self) { path in row(path).tag(path) }
                     .onMove { player.move($0, $1) }
             }
@@ -394,15 +446,21 @@ struct ContentView: View {
             Image(systemName: path == player.selected && player.playing ? "speaker.wave.2.fill" : "music.note")
                 .foregroundColor(path == player.selected ? .orange : .secondary)
                 .frame(width: 18)
-            Text(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent).lineLimit(1)
+            Text(fileName(path)).lineLimit(1)
             Spacer()
             if let loop = player.loops[path] {
                 Text("\(String(format: "%.0f", loop.target)) · \(clockText(Double(loop.left.count) / sampleRate * loop.original / loop.target))")
                     .foregroundColor(.secondary).monospacedDigit()
             } else {
-                Text(player.failed[path] == nil ? "…" : "can't open").foregroundColor(.secondary)
+                if player.failed[path] == nil {
+                    LoadingBar(loading: player.loading, path: path).frame(width: 90)
+                } else {
+                    Text("can't open").foregroundColor(.secondary)
+                }
             }
         }
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture(count: 2).onEnded { player.open(path, play: true) })
             TextField("Add note", text: Binding(get: { player.notes[path] ?? "" },
                                                 set: { player.notes[path] = $0 }))
                 .textFieldStyle(.plain).font(.caption).foregroundColor(.secondary)
@@ -423,7 +481,7 @@ struct ContentView: View {
                 }.frame(maxWidth: 280)
             }
             Spacer()
-            Text(player.current?.name ?? "Pick a loop").font(.title2).lineLimit(1)
+            Text(player.current?.name ?? player.waiting.map(fileName) ?? "Pick a loop").font(.title2).lineLimit(1)
             if let path = player.selected, let note = player.notes[path], !note.isEmpty {
                 Text(note).font(.title3).foregroundColor(.orange).multilineTextAlignment(.center)
             }
@@ -453,7 +511,14 @@ struct ContentView: View {
                 round("chevron.right.2", "5 BPM") { player.step(5) }
             }
             Button { player.resetTempo() } label: { Label("Reset speed", systemImage: "arrow.counterclockwise") }
-            Text(player.status).foregroundColor(.red).font(.caption)
+            if let path = player.waiting {
+                HStack(spacing: 8) {
+                    Text("Loading \(fileName(path))").lineLimit(1).foregroundColor(.secondary)
+                    LoadingBar(loading: player.loading, path: path).frame(width: 160)
+                }.font(.caption).frame(height: 16)
+            } else {
+                Text(player.status).foregroundColor(.red).font(.caption).frame(height: 16)
+            }
         }
         .padding()
     }
@@ -477,6 +542,28 @@ struct ContentView: View {
                     .contentShape(Circle())
             }.buttonStyle(.plain)
             Text(caption).font(.caption).foregroundColor(.secondary)
+        }
+    }
+}
+
+func fileName(_ path: String) -> String {
+    URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+}
+
+/// Progress of one file, or "Waiting" until its turn comes.
+struct LoadingBar: View {
+    @ObservedObject var loading: Loading
+    let path: String
+
+    var body: some View {
+        if loading.path == path {
+            HStack(spacing: 6) {
+                ProgressView(value: loading.fraction).controlSize(.small).tint(.orange)
+                Text("\(Int(loading.fraction * 100))%").font(.caption).foregroundColor(.secondary)
+                    .monospacedDigit().frame(width: 32, alignment: .trailing)
+            }
+        } else {
+            Text("Waiting").foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 }
@@ -541,7 +628,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 return event
             }
-            return player.key(event.keyCode) ? nil : event
+            return player.key(event) ? nil : event
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
