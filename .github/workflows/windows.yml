@@ -1,0 +1,54 @@
+name: windows
+on:
+  push:
+    paths: ["windows/**", "core.*", "third_party/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          call windows\build.cmd
+      - name: Make files to decode
+        shell: pwsh
+        run: |
+          if ((Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue) -and -not (Get-WindowsFeature Server-Media-Foundation).Installed) { Install-WindowsFeature Server-Media-Foundation }
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress | Out-Null }
+          mkdir media | Out-Null
+          foreach ($f in "a.mp3","b.m4a","c.flac","d.wma","e.aiff","f.wav") {
+            ffmpeg -v error -f lavfi -i "aevalsrc='0.1*sin(1382*t)+0.8*exp(-mod(t,0.6)/0.03)*sin(565*mod(t,0.6))':s=44100:d=30" -ac 2 "media/$f"
+            if ($LASTEXITCODE) { throw $f }
+          }
+      - name: Test
+        shell: pwsh
+        run: dotnet run --project windows/test -c Release -- shots (Get-ChildItem media | ForEach-Object FullName)
+      - name: Start the finished app
+        shell: pwsh
+        run: |
+          $p = Start-Process windows/dist/LoopKing.exe -PassThru
+          Start-Sleep 12
+          if ($p.HasExited) { throw "it quit with code $($p.ExitCode)" }
+          $p.Refresh(); "window: '$($p.MainWindowTitle)'  memory: $([int]($p.WorkingSet64/1MB)) MB"
+          if ($p.MainWindowTitle -ne "LoopKing") { throw "no window" }
+          Stop-Process $p
+          Get-ChildItem windows/dist | Format-Table Name, Length
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: shots/*.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LoopKing-windows
+          path: windows/dist/LoopKing.exe

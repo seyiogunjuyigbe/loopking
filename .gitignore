@@ -1,2 +1,8 @@
 dist/
 *.app/
+.DS_Store
+windows/native/
+windows/obj/
+windows/dist/
+bin/
+obj/

@@ -1,0 +1,13 @@
+LIBRARY loopcore
+EXPORTS
+  lp_create
+  lp_destroy
+  lp_load
+  lp_set_tempo
+  lp_play
+  lp_stop
+  lp_is_playing
+  lp_seek
+  lp_position
+  lp_render
+  lp_detect_bpm

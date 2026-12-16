@@ -1,0 +1,342 @@
+using Avalonia;
+using Avalonia.Animation;
+using Avalonia.Controls;
+using Avalonia.Controls.Documents;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Platform;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+namespace LoopKing;
+
+public sealed class MainWindow : Window
+{
+    readonly Player player;
+    readonly Dictionary<string, Row> rows = new(StringComparer.OrdinalIgnoreCase);
+    readonly StackPanel list = new() { Spacing = 2, Background = Brushes.Transparent };
+    readonly ScrollViewer scroll;
+    readonly Control empty;
+    readonly Press save;
+    readonly Border glow, dropFrame, noteBox;
+    readonly ComboBox outputs = new() { Focusable = false, Width = 240, Background = Look.Raised, BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(8) };
+    readonly TextBlock name = Look.Text("", 28, Brushes.White, FontWeight.Bold), note = Look.Text("", 21, Look.HotBrush, FontWeight.SemiBold);
+    readonly TextBlock tempo = Look.Text("", 88, Brushes.White, FontWeight.ExtraBold), detected = Look.Text("", 14, Look.Grey);
+    readonly TextBlock playWord = Look.Text("Play", 13, Look.Grey), status = Look.Text("", 14, Look.Bad), loadingName = Look.Text("", 13, Look.Grey);
+    readonly LoadingBar loading = new() { Width = 160 };
+    readonly StackPanel loadingLine = new() { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Center };
+    readonly Viewbox playIcon = Look.Icon(Look.Play, 46, Brushes.Black, true);
+    readonly Border playFace;
+    readonly Press reset;
+    readonly Control seekArea, buttons;
+    readonly SeekBar seek;
+    bool filling, spaceHeld;
+
+    public MainWindow(Player player)
+    {
+        this.player = player;
+        Title = "LoopKing";
+        Width = 980; Height = 700; MinWidth = 880; MinHeight = 660;
+        Background = Look.Stage;
+        Focusable = true;
+        try { Icon = new WindowIcon(AssetLoader.Open(new Uri("avares://LoopKing/icon.ico"))); } catch { }
+
+        // MARK: left side
+        var wave = Look.Icon(Look.Wave, 48, Look.HotBrush);
+        var hint = Look.Text("Drop audio files here", 16, Look.Grey, FontWeight.SemiBold);
+        empty = new StackPanel { Spacing = 12, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, Children = { wave, hint } };
+        scroll = new ScrollViewer { Content = list, Focusable = false };
+        save = Small("Save list", Look.Save, SaveList);
+        var top = new Grid { ColumnDefinitions = new("*,8,*"), Children = { Small("Open list", Look.Folder, OpenList), save } };
+        Grid.SetColumn(save, 2);
+        var add = new Press("Add loops", Face(Look.Plus, "Add loops", 15, Look.HotBrush, Look.Warm(0.15), 42, 10), AddFiles);
+        var side = new Grid { RowDefinitions = new("Auto,*,Auto"), RowSpacing = 10, Margin = new Thickness(12), Children = { top, empty, scroll, add } };
+        Grid.SetRow(empty, 1); Grid.SetRow(scroll, 1); Grid.SetRow(add, 2);
+
+        // MARK: right side
+        outputs.SelectionChanged += (_, _) =>
+        {
+            if (filling || outputs.SelectedIndex < 0) return;
+            player.ChooseDevice(outputs.SelectedIndex == 0 ? null : player.Devices[outputs.SelectedIndex - 1].Id);
+            Focus();
+        };
+        var output = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right,
+                                      Children = { Look.Icon(Look.Speaker, 18, Look.Grey), outputs } };
+        name.HorizontalAlignment = HorizontalAlignment.Center;
+        note.TextWrapping = TextWrapping.Wrap; note.TextAlignment = TextAlignment.Center; note.MaxLines = 3;
+        noteBox = new Border { Child = note, Padding = new Thickness(18, 10), CornerRadius = new CornerRadius(12), Background = Look.Warm(0.14),
+                               BorderBrush = Look.Warm(0.45), BorderThickness = new Thickness(1), HorizontalAlignment = HorizontalAlignment.Center };
+        var unit = Look.Text("BPM", 18, Look.Grey, FontWeight.Bold);
+        unit.VerticalAlignment = VerticalAlignment.Bottom; unit.Margin = new Thickness(0, 0, 0, 18);
+        tempo.LineHeight = 92;
+        var tempoRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Height = 92, HorizontalAlignment = HorizontalAlignment.Center, Children = { tempo, unit } };
+        reset = new Press("Reset speed", Face(Look.Back, "Reset speed", 14, Look.HotBrush, Look.Warm(0.15), 28, 14, 12), player.ResetTempo);
+        var tempoLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Height = 30, HorizontalAlignment = HorizontalAlignment.Center, Children = { detected, reset } };
+        TextBlock now = Look.Text("0:00", 15, Look.Grey, FontWeight.SemiBold), end = Look.Text("0:00", 15, Look.Grey, FontWeight.SemiBold);
+        end.HorizontalAlignment = HorizontalAlignment.Right;
+        seek = new SeekBar(player, now, end);
+        seekArea = new StackPanel { Spacing = 4, Margin = new Thickness(12, 0), Children = { seek, new Panel { Children = { now, end } } } };
+
+        playFace = new Border { Width = 108, Height = 108, CornerRadius = new CornerRadius(54), Child = playIcon, Background = new LinearGradientBrush {
+            StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative), EndPoint = new RelativePoint(0, 1, RelativeUnit.Relative),
+            GradientStops = { new GradientStop(Color.FromRgb(255, 184, 64), 0), new GradientStop(Look.Hot, 1) } } };
+        playWord.HorizontalAlignment = HorizontalAlignment.Center;
+        var play = new StackPanel { Spacing = 6, Margin = new Thickness(8, 0), Children = { new Press("Play or stop", playFace, player.Toggle), playWord } };
+        buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, HorizontalAlignment = HorizontalAlignment.Center,
+                                   Children = { Step("−5", -5), Step("−1", -1), play, Step("+1", 1), Step("+5", 5) } };
+        status.HorizontalAlignment = HorizontalAlignment.Center;
+        loadingLine.Children.AddRange([loadingName, loading]);
+
+        var middle = new StackPanel { Spacing = 12, VerticalAlignment = VerticalAlignment.Center, Children = { name, noteBox, tempoRow, tempoLine, seekArea } };
+        var main = new Grid { RowDefinitions = new("Auto,*,Auto,20"), RowSpacing = 12, Margin = new Thickness(16),
+                              Children = { output, middle, buttons, status, loadingLine } };
+        Grid.SetRow(middle, 1); Grid.SetRow(buttons, 2); Grid.SetRow(status, 3); Grid.SetRow(loadingLine, 3);
+
+        // Glows while playing, so the state reads at a glance.
+        glow = new Border { Opacity = 0, IsHitTestVisible = false, Background = new RadialGradientBrush {
+                RadiusX = new RelativeScalar(460, RelativeUnit.Absolute), RadiusY = new RelativeScalar(460, RelativeUnit.Absolute),
+                GradientStops = { new GradientStop(Color.FromArgb(46, 255, 148, 31), 0), new GradientStop(Color.FromArgb(0, 255, 148, 31), 1) } },
+            Transitions = [new DoubleTransition { Property = OpacityProperty, Duration = TimeSpan.FromSeconds(0.35) }] };
+        var left = new Border { Background = Look.Side, Child = side };
+        var right = new Panel { Children = { glow, main } };
+        Grid.SetColumn(right, 1);
+        dropFrame = new Border { BorderBrush = Look.HotBrush, BorderThickness = new Thickness(3), IsVisible = false, IsHitTestVisible = false };
+        Content = new Panel { Background = Brushes.Transparent, Children = { new Grid { ColumnDefinitions = new("320,*"), Children = { left, right } }, dropFrame } };
+
+        // MARK: input
+        AddHandler(KeyDownEvent, OnKey, RoutingStrategies.Tunnel);
+        AddHandler(KeyUpEvent, (_, e) => { if (e.Key == Key.Space) spaceHeld = false; }, RoutingStrategies.Tunnel);
+        Deactivated += (_, _) => spaceHeld = false;
+        // a click anywhere but a note hands the keys back to playback
+        AddHandler(PointerPressedEvent, (_, e) => { if (Inside<TextBox>(e.Source) == null) Focus(); }, RoutingStrategies.Tunnel);
+        list.PointerPressed += ListPressed;
+        list.PointerMoved += ListMoved;
+        list.PointerReleased += ListReleased;
+        list.PointerCaptureLost += (_, _) => EndDrag();
+        DragDrop.SetAllowDrop(this, true);
+        AddHandler(DragDrop.DragOverEvent, (_, e) =>
+        {
+            bool files = e.DataTransfer.Contains(DataFormat.File);
+            e.DragEffects = files ? DragDropEffects.Copy : DragDropEffects.None;
+            dropFrame.IsVisible = files;
+        });
+        AddHandler(DragDrop.DragLeaveEvent, (_, _) => dropFrame.IsVisible = false);
+        AddHandler(DragDrop.DropEvent, (_, e) =>
+        {
+            dropFrame.IsVisible = false;
+            player.Add(Local(e.DataTransfer.TryGetFiles() ?? []));
+        });
+
+        player.Changed += Refresh;
+        player.Progress += ShowProgress;
+        var timer = new DispatcherTimer(TimeSpan.FromMilliseconds(33), DispatcherPriority.Render, (_, _) => { if (player.Playing) seek.Tick(); });
+        timer.Start();
+        Closed += (_, _) => timer.Stop();
+        Opened += (_, _) => Focus();
+        Refresh();
+    }
+
+    static T? Inside<T>(object? source) where T : Visual => (source as Visual)?.FindAncestorOfType<T>(true);
+    static IEnumerable<string> Local(IEnumerable<IStorageItem> items) => items.Select(f => f.TryGetLocalPath()).OfType<string>();
+
+    void OnKey(object? sender, KeyEventArgs e)
+    {
+        if (Inside<TextBox>(FocusManager?.GetFocusedElement()) != null)
+        {
+            if (e.Key is Key.Enter or Key.Escape) { Focus(); e.Handled = true; }
+            return;
+        }
+        if ((e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta)) != 0) return;
+        if (e.Key == Key.Space)
+        {
+            e.Handled = true;
+            if (spaceHeld) return;          // a held pedal must not flutter
+            spaceHeld = true;
+        }
+        if (player.Press(e.Key, e.KeySymbol)) e.Handled = true;
+    }
+
+    // MARK: files
+
+    static readonly FilePickerFileType Audio = new("Audio") { Patterns = ["*.wav", "*.mp3", "*.m4a", "*.aac", "*.flac", "*.wma", "*.aif", "*.aiff"] };
+    static readonly FilePickerFileType Lists = new("LoopKing list") { Patterns = ["*.looplist"] };
+    async void AddFiles() =>
+        player.Add(Local(await StorageProvider.OpenFilePickerAsync(new() { AllowMultiple = true, FileTypeFilter = [Audio, FilePickerFileTypes.All] })));
+    async void OpenList()
+    {
+        var f = Local(await StorageProvider.OpenFilePickerAsync(new() { FileTypeFilter = [Lists] })).FirstOrDefault();
+        if (f != null) player.OpenList(f);
+    }
+    async void SaveList()
+    {
+        var f = await StorageProvider.SaveFilePickerAsync(new() { SuggestedFileName = "Set list", DefaultExtension = "looplist", FileTypeChoices = [Lists] });
+        if (f?.TryGetLocalPath() is { } path) player.SaveList(path);
+    }
+
+    // MARK: list. Click opens, double-click plays, dragging reorders.
+
+    string? pressed;
+    Point pressedAt;
+    bool moving;
+
+    void ListPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(list).Properties.IsLeftButtonPressed || Inside<TextBox>(e.Source) != null) return;
+        if (Inside<Row>(e.Source) is not { } row) return;
+        if (e.ClickCount == 2) { pressed = null; player.Open(row.Path, true); return; }
+        pressed = row.Path; pressedAt = e.GetPosition(list); moving = false;
+        e.Pointer.Capture(list);
+    }
+    void ListMoved(object? sender, PointerEventArgs e)
+    {
+        if (pressed == null || !rows.TryGetValue(pressed, out var row)) return;
+        var p = e.GetPosition(list);
+        if (!moving && Math.Abs(p.Y - pressedAt.Y) < 8) return;
+        moving = true;
+        row.Opacity = 0.6;
+        int from = player.Paths.FindIndex(x => Player.IsSame(x, pressed));
+        int to = Math.Clamp((int)(p.Y / (row.Bounds.Height + list.Spacing)), 0, player.Paths.Count - 1);
+        if (from >= 0 && from != to) player.Move(from, to);
+    }
+    void ListReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        var path = pressed; bool moved = moving;
+        EndDrag();
+        e.Pointer.Capture(null);
+        if (path != null && !moved) player.Open(path, false);
+    }
+    void EndDrag()
+    {
+        if (pressed != null && rows.TryGetValue(pressed, out var row)) row.Opacity = 1;
+        pressed = null; moving = false;
+    }
+
+    // MARK: showing the state
+
+    void ShowProgress()
+    {
+        foreach (var r in rows.Values) if (r.Loading.IsVisible) r.Loading.Show(player, r.Path);
+        if (player.Waiting != null) loading.Show(player, player.Waiting);
+    }
+
+    void Refresh()
+    {
+        foreach (var gone in rows.Keys.Where(k => !player.Paths.Contains(k, StringComparer.OrdinalIgnoreCase)).ToList())
+        {
+            list.Children.Remove(rows[gone]); rows.Remove(gone);
+        }
+        for (int i = 0; i < player.Paths.Count; i++)
+        {
+            if (!rows.TryGetValue(player.Paths[i], out var row)) rows[player.Paths[i]] = row = new Row(player, player.Paths[i]);
+            int at = list.Children.IndexOf(row);
+            if (at < 0) list.Children.Insert(i, row); else if (at != i) list.Children.Move(at, i);
+            row.Refresh();
+        }
+        bool any = player.Paths.Count > 0;
+        empty.IsVisible = !any; scroll.IsVisible = any;
+        save.IsEnabled = any; save.Opacity = any ? 1 : 0.4;
+
+        filling = true;
+        string[] names = ["System default", .. player.Devices.Select(d => d.Name)];
+        if (outputs.ItemsSource is not string[] old || !old.SequenceEqual(names)) outputs.ItemsSource = names;
+        outputs.SelectedIndex = player.DeviceId == null ? 0 : 1 + player.Devices.FindIndex(d => d.Id == player.DeviceId);
+        filling = false;
+
+        var loop = player.Current;
+        name.Text = loop?.Name ?? (player.Waiting != null ? Look.FileName(player.Waiting) : "Pick a loop");
+        name.Foreground = loop == null ? Look.Grey : Brushes.White;
+        note.Text = player.Selected != null ? player.Notes.GetValueOrDefault(player.Selected, "") : "";
+        noteBox.IsVisible = note.Text != "";
+        tempo.Text = loop != null ? Look.Bpm(loop.Target) : "–";
+        tempo.Foreground = loop == null ? Look.Faint : Brushes.White;
+        detected.Text = loop != null ? "Detected tempo " + Look.Bpm(loop.Original) : "";
+        reset.IsVisible = loop != null && Math.Abs(loop.Target - loop.Original) > 0.001;
+        seekArea.IsVisible = loop != null;
+        seek.Tick();
+        glow.Opacity = player.Playing ? 1 : 0;
+        Look.Set(playIcon, player.Playing ? Look.Stop : Look.Play, Brushes.Black, true);
+        playFace.BoxShadow = player.Playing ? new BoxShadows(new BoxShadow { Blur = 44, Color = Color.FromArgb(153, 255, 148, 31) }) : default;
+        playWord.Text = player.Playing ? "Stop" : "Play";
+        buttons.Opacity = loop == null && player.Waiting == null ? 0.35 : 1;
+        status.Text = player.Status;
+        status.IsVisible = player.Waiting == null;
+        loadingLine.IsVisible = player.Waiting != null;
+        if (player.Waiting != null) { loadingName.Text = "Loading " + Look.FileName(player.Waiting); loading.Show(player, player.Waiting); }
+    }
+
+    // MARK: pieces
+
+    static Border Face(string icon, string text, double size, IBrush color, IBrush back, double height, double radius, double pad = 0) => new()
+    {
+        Height = height, CornerRadius = new CornerRadius(radius), Background = back, Padding = new Thickness(pad, 0),
+        Child = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7, HorizontalAlignment = HorizontalAlignment.Center,
+                                 Children = { Look.Icon(icon, size, color), Look.Text(text, size, color, FontWeight.SemiBold) } },
+    };
+    static Press Small(string text, string icon, Action action) => new(text, Face(icon, text, 13, Brushes.White, Look.Raised, 30, 8), action);
+
+    Control Step(string text, double delta)
+    {
+        var number = Look.Text(text, 26, Brushes.White, FontWeight.Bold); number.LineHeight = 30;
+        var unit = Look.Text("BPM", 11, Look.Grey, FontWeight.Bold);
+        number.HorizontalAlignment = unit.HorizontalAlignment = HorizontalAlignment.Center;
+        var face = new Border { Width = 76, Height = 76, CornerRadius = new CornerRadius(38), Background = Look.Raised, BorderBrush = Look.White(0.1), BorderThickness = new Thickness(1),
+                                Child = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Children = { number, unit } } };
+        string word = delta > 0 ? "Faster" : "Slower";
+        var caption = Look.Text(word, 13, Look.Grey); caption.HorizontalAlignment = HorizontalAlignment.Center;
+        return new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center,
+                                Children = { new Press($"{word} by {Math.Abs(delta)} BPM", face, () => player.Step(delta)), caption } };
+    }
+}
+
+sealed class Row : Border
+{
+    public readonly string Path;
+    public readonly LoadingBar Loading = new() { Width = 110 };
+    readonly Player player;
+    readonly Viewbox icon = Look.Icon(Look.Note, 16, Look.Grey), pencil = Look.Icon(Look.Pencil, 13, Look.Grey);
+    readonly TextBlock info = Look.Text("", 13, Look.Grey);
+    readonly TextBox note = new() { PlaceholderText = "Add note", FontSize = 13, FontWeight = FontWeight.Medium, MinHeight = 0, Padding = new Thickness(4, 2),
+                                    BorderThickness = new Thickness(0), Background = Brushes.Transparent, AcceptsReturn = false };
+
+    public Row(Player player, string path)
+    {
+        this.player = player; Path = path;
+        Padding = new Thickness(10, 6); CornerRadius = new CornerRadius(10); BorderThickness = new Thickness(1);
+        var title = Look.Text(Look.FileName(path), 14, Brushes.White, FontWeight.SemiBold);
+        title.Margin = new Thickness(4, 0, 8, 0);
+        var grid = new Grid { ColumnDefinitions = new("20,*,Auto"), RowDefinitions = new("22,24"), Children = { icon, title, info, Loading, pencil, note } };
+        Grid.SetColumn(title, 1); Grid.SetColumn(info, 2); Grid.SetColumn(Loading, 2);
+        Grid.SetRow(pencil, 1); Grid.SetRow(note, 1); Grid.SetColumn(note, 1); Grid.SetColumnSpan(note, 2);
+        // the theme paints the box on hover and focus; keep it plain
+        foreach (var key in new[] { "TextControlBackground", "TextControlBackgroundPointerOver", "TextControlBackgroundFocused" }) note.Resources[key] = Brushes.Transparent;
+        foreach (var key in new[] { "TextControlForegroundPointerOver", "TextControlForegroundFocused" }) note.Resources[key] = Look.HotBrush;
+        note.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
+        Child = grid;
+        note.TextChanged += (_, _) => { if ((note.Text ?? "") != player.Notes.GetValueOrDefault(path, "")) player.SetNote(path, note.Text ?? ""); };
+        var remove = new MenuItem { Header = "Remove from list" };
+        remove.Click += (_, _) => player.Remove(path);
+        ContextMenu = new ContextMenu { Items = { remove } };
+    }
+
+    public void Refresh()
+    {
+        bool open = Player.IsSame(player.Selected, Path), on = Player.IsSame(player.Waiting ?? player.Selected, Path);
+        Background = on ? Look.Warm(0.18) : Brushes.Transparent;
+        BorderBrush = on ? Look.Warm(0.7) : Brushes.Transparent;
+        Look.Set(icon, open && player.Playing ? Look.Speaker : Look.Note, open ? Look.HotBrush : Look.Grey);
+        var text = player.Notes.GetValueOrDefault(Path, "");
+        if ((note.Text ?? "") != text) note.Text = text;
+        note.Foreground = text != "" ? Look.HotBrush : Look.Grey;
+        Look.Set(pencil, Look.Pencil, text != "" ? Look.HotBrush : Look.Grey);
+        var loop = player.Loops.GetValueOrDefault(Path);
+        bool failed = player.Failed.ContainsKey(Path);
+        Loading.IsVisible = loop == null && !failed;
+        info.IsVisible = !Loading.IsVisible;
+        if (loop != null) info.Text = $"{loop.Target:0} · {Look.Clock(loop.Seconds * loop.Original / loop.Target)}";
+        else if (failed) info.Text = "can't open";
+        else Loading.Show(player, Path);
+        info.Foreground = failed ? Look.Bad : open ? Look.HotBrush : Look.Grey;
+    }
+}
