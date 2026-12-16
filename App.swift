@@ -87,6 +87,7 @@ final class Player: ObservableObject {
     @Published var devices: [OutputDevice] = []
     @Published var deviceChoice: AudioDeviceID = 0 { didSet { restartEngine() } }   // 0 = system default
     @Published var status = ""
+    @Published var typedTempo: String?     // set while a tempo is being typed
 
     let clock = Clock()
     private var timer: Timer?
@@ -330,6 +331,7 @@ final class Player: ObservableObject {
         }
         guard let loop = loops[path] else { return }
         status = ""
+        typedTempo = nil
         selected = path
         release()
         let resume = playing
@@ -363,6 +365,15 @@ final class Player: ObservableObject {
     /// Live tempo step. Lands on whole BPM numbers.
     func step(_ delta: Double) {
         update { $0.target = min(240, max(40, ($0.target + delta).rounded())) }
+    }
+    /// Return applies what was typed. Anything else leaves the tempo alone, so a half-typed number never plays.
+    func applyTyped() {
+        let text = (typedTempo ?? "").replacingOccurrences(of: ",", with: ".")
+        typedTempo = nil
+        if text.isEmpty { return }
+        guard let bpm = Double(text), (40...240).contains(bpm) else { status = "Type a tempo from 40 to 240"; return }
+        status = ""
+        update { $0.target = (bpm * 10).rounded() / 10 }
     }
     func resetTempo() { update { $0.target = $0.original } }
 
@@ -585,13 +596,7 @@ struct ContentView: View {
                     .background(RoundedRectangle(cornerRadius: 12).fill(Color.hot.opacity(0.14)))
                     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.hot.opacity(0.45)))
             }
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(loop.map { bpmText($0.target) } ?? "–")
-                    .font(.system(size: 84, weight: .heavy, design: .rounded)).monospacedDigit()
-                    .lineLimit(1).minimumScaleFactor(0.5)
-                    .foregroundColor(loop == nil ? Color.white.opacity(0.15) : .white)
-                Text("BPM").font(.system(size: 18, weight: .bold, design: .rounded)).foregroundColor(.secondary)
-            }
+            TempoNumber(player: player, loop: loop)
             .frame(height: 86)
             tempoLine(loop).frame(height: 30)
             if let loop = loop {
@@ -605,18 +610,22 @@ struct ContentView: View {
             HStack(spacing: 16) {
                 step("−5", -5)
                 step("−1", -1)
-                Button { player.toggle() } label: {
-                    Image(systemName: player.playing ? "stop.fill" : "play.fill")
-                        .font(.system(size: 42, weight: .bold))
-                        .foregroundColor(.black)
-                        .frame(width: 108, height: 108)
-                        .background(Circle().fill(LinearGradient(colors: [Color(red: 1, green: 0.72, blue: 0.25), .hot],
-                                                                 startPoint: .top, endPoint: .bottom)))
-                        .shadow(color: Color.hot.opacity(player.playing ? 0.6 : 0), radius: 22)
-                        .contentShape(Circle())
+                VStack(spacing: 6) {
+                    Button { player.toggle() } label: {
+                        Image(systemName: player.playing ? "stop.fill" : "play.fill")
+                            .font(.system(size: 42, weight: .bold))
+                            .foregroundColor(.black)
+                            .frame(width: 108, height: 108)
+                            .background(Circle().fill(LinearGradient(colors: [Color(red: 1, green: 0.72, blue: 0.25), .hot],
+                                                                     startPoint: .top, endPoint: .bottom)))
+                            .shadow(color: Color.hot.opacity(player.playing ? 0.6 : 0), radius: 22)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(Press()).focusable(false).padding(.horizontal, 8)
+                    .accessibilityLabel(player.playing ? "Stop" : "Play")
+                    Text(player.playing ? "Stop" : "Play").font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.secondary).accessibilityHidden(true)
                 }
-                .buttonStyle(Press()).focusable(false).padding(.horizontal, 8)
-                .accessibilityLabel(player.playing ? "Stop" : "Play")
                 step("+1", 1)
                 step("+5", 5)
             }
@@ -651,20 +660,62 @@ struct ContentView: View {
     }
 
     func step(_ title: String, _ delta: Double) -> some View {
-        Button { player.step(delta) } label: {
-            Text(title).font(.system(size: 26, weight: .bold, design: .rounded)).foregroundColor(.white)
+        VStack(spacing: 6) {
+            Button { player.step(delta) } label: {
+                VStack(spacing: -2) {
+                    Text(title).font(.system(size: 26, weight: .bold, design: .rounded)).foregroundColor(.white)
+                    Text("BPM").font(.system(size: 11, weight: .bold, design: .rounded)).foregroundColor(.secondary)
+                }
                 .frame(width: 76, height: 76)
                 .background(Circle().fill(Color.raised))
                 .overlay(Circle().strokeBorder(Color.white.opacity(0.1)))
                 .contentShape(Circle())
+            }
+            .buttonStyle(Press()).focusable(false)
+            .accessibilityLabel("\(delta > 0 ? "Faster" : "Slower") by \(Int(abs(delta))) BPM")
+            Text(delta > 0 ? "Faster" : "Slower").font(.system(size: 13, weight: .medium)).foregroundColor(.secondary)
+                .accessibilityHidden(true)
         }
-        .buttonStyle(Press()).focusable(false)
-        .accessibilityLabel("\(delta > 0 ? "Faster" : "Slower") by \(Int(abs(delta))) BPM")
     }
 }
 
 func fileName(_ path: String) -> String {
     URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+}
+
+/// The big tempo. Click it to type one.
+struct TempoNumber: View {
+    @ObservedObject var player: Player
+    let loop: Loop?
+    @FocusState private var typing: Bool
+    private let face = Font.system(size: 84, weight: .heavy, design: .rounded).monospacedDigit()
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            if player.typedTempo != nil {
+                TextField("", text: Binding(get: { player.typedTempo ?? "" },
+                                            set: { if player.typedTempo != nil { player.typedTempo = String($0.filter { "0123456789.,".contains($0) }.prefix(5)) } }),
+                          prompt: Text(bpmText(loop?.target ?? 0)).foregroundColor(.white.opacity(0.2)))
+                    .textFieldStyle(.plain).font(face).foregroundColor(.hot)
+                    .multilineTextAlignment(.trailing).frame(width: 230)
+                    .focused($typing)
+                    .onAppear { DispatchQueue.main.async { typing = true } }
+                    .onChange(of: typing) { if !$0 { player.typedTempo = nil } }
+                Text("BPM").font(.system(size: 18, weight: .bold, design: .rounded)).foregroundColor(.secondary)
+            } else {
+                Button { player.typedTempo = "" } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(loop.map { bpmText($0.target) } ?? "–").font(face)
+                            .lineLimit(1).minimumScaleFactor(0.5)
+                            .foregroundColor(loop == nil ? Color.white.opacity(0.15) : .white)
+                        Text("BPM").font(.system(size: 18, weight: .bold, design: .rounded)).foregroundColor(.secondary)
+                        if loop != nil { Image(systemName: "square.and.pencil").font(.system(size: 15)).foregroundColor(.secondary) }
+                    }.contentShape(Rectangle())
+                }
+                .buttonStyle(Press()).focusable(false).disabled(loop == nil).help("Click to type a tempo")
+            }
+        }
+    }
 }
 
 /// Progress of one file, or "Waiting" until its turn comes.
@@ -745,7 +796,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if NSApp.keyWindow is NSSavePanel || NSApp.keyWindow?.sheetParent != nil { return event }
             if NSApp.keyWindow?.firstResponder is NSTextView {
                 // Return or Esc finishes typing, so space and arrows work again
-                if event.keyCode == 36 || event.keyCode == 53 {
+                if [36, 76, 53].contains(event.keyCode) {
+                    if event.keyCode == 53 { player.typedTempo = nil } else if player.typedTempo != nil { player.applyTyped() }
                     NSApp.keyWindow?.makeFirstResponder(nil)
                     return nil
                 }

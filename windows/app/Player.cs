@@ -201,6 +201,18 @@ public sealed class Player
     {
         if (Current is { } l) SetTarget(Math.Clamp(Math.Round(l.Target + delta, MidpointRounding.AwayFromZero), 40, 240));
     }
+    /// Return applies what was typed. Anything out of range leaves the tempo alone.
+    public void TypeTempo(string text)
+    {
+        if (Current == null || text.Trim() == "") return;
+        if (double.TryParse(text.Trim().Replace(',', '.'), System.Globalization.NumberStyles.AllowDecimalPoint,
+                            System.Globalization.CultureInfo.InvariantCulture, out var bpm) && bpm is >= 40 and <= 240)
+        {
+            Status = "";
+            SetTarget(Math.Round(bpm, 1));
+        }
+        else { Status = "Type a tempo from 40 to 240"; Tell(); }
+    }
     public void ResetTempo() { if (Current is { } l) SetTarget(l.Original); }
     void SetTarget(double bpm)
     {

@@ -24,6 +24,10 @@ public sealed class MainWindow : Window
     readonly ComboBox outputs = new() { Focusable = false, Width = 240, Background = Look.Raised, BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(8) };
     readonly TextBlock name = Look.Text("", 28, Brushes.White, FontWeight.Bold), note = Look.Text("", 21, Look.HotBrush, FontWeight.SemiBold);
     readonly TextBlock tempo = Look.Text("", 88, Brushes.White, FontWeight.ExtraBold), detected = Look.Text("", 14, Look.Grey);
+    readonly TextBox typed = new() { FontSize = 88, FontWeight = FontWeight.ExtraBold, Width = 270, MaxLength = 5, Padding = new Thickness(0), MinHeight = 0,
+                                     TextAlignment = TextAlignment.Right, BorderThickness = new Thickness(0), IsVisible = false };
+    readonly Viewbox typeHint = Look.Icon(Look.Pencil, 17, Look.Grey);
+    readonly Press typeTempo;
     readonly TextBlock playWord = Look.Text("Play", 13, Look.Grey), status = Look.Text("", 14, Look.Bad), loadingName = Look.Text("", 13, Look.Grey);
     readonly LoadingBar loading = new() { Width = 160 };
     readonly StackPanel loadingLine = new() { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Center };
@@ -71,7 +75,17 @@ public sealed class MainWindow : Window
         var unit = Look.Text("BPM", 18, Look.Grey, FontWeight.Bold);
         unit.VerticalAlignment = VerticalAlignment.Bottom; unit.Margin = new Thickness(0, 0, 0, 18);
         tempo.LineHeight = 92;
-        var tempoRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Height = 92, HorizontalAlignment = HorizontalAlignment.Center, Children = { tempo, unit } };
+        typeHint.VerticalAlignment = VerticalAlignment.Bottom; typeHint.Margin = new Thickness(0, 0, 0, 20);
+        typeTempo = new Press("Type a tempo", new Panel { Background = Brushes.Transparent, Children = { tempo } }, StartTyping);
+        ToolTip.SetTip(typeTempo, "Click to type a tempo");
+        Look.Plain(typed);
+        typed.LostFocus += (_, _) => StopTyping();      // only Enter applies it
+        typed.TextChanging += (_, _) =>
+        {
+            var clean = string.Concat((typed.Text ?? "").Where(c => char.IsAsciiDigit(c) || c is '.' or ','));
+            if (clean != (typed.Text ?? "")) typed.Text = clean;
+        };
+        var tempoRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Height = 92, HorizontalAlignment = HorizontalAlignment.Center, Children = { typeTempo, typed, unit, typeHint } };
         reset = new Press("Reset speed", Face(Look.Back, "Reset speed", 14, Look.HotBrush, Look.Warm(0.15), 28, 14, 12), player.ResetTempo);
         var tempoLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Height = 30, HorizontalAlignment = HorizontalAlignment.Center, Children = { detected, reset } };
         TextBlock now = Look.Text("0:00", 15, Look.Grey, FontWeight.SemiBold), end = Look.Text("0:00", 15, Look.Grey, FontWeight.SemiBold);
@@ -145,7 +159,13 @@ public sealed class MainWindow : Window
     {
         if (Inside<TextBox>(FocusManager?.GetFocusedElement()) != null)
         {
-            if (e.Key is Key.Enter or Key.Escape) { Focus(); e.Handled = true; }
+            if (e.Key is Key.Enter or Key.Escape)
+            {
+                var text = typed.IsVisible && e.Key == Key.Enter ? typed.Text ?? "" : "";
+                Focus();
+                player.TypeTempo(text);
+                e.Handled = true;
+            }
             return;
         }
         if ((e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta)) != 0) return;
@@ -157,6 +177,15 @@ public sealed class MainWindow : Window
         }
         if (player.Press(e.Key, e.KeySymbol)) e.Handled = true;
     }
+
+    void StartTyping()
+    {
+        if (player.Current is not { } loop) return;
+        typed.Text = ""; typed.PlaceholderText = Look.Bpm(loop.Target);
+        typed.IsVisible = true; typeTempo.IsVisible = false;
+        typed.Focus();
+    }
+    void StopTyping() { typed.IsVisible = false; typeTempo.IsVisible = true; }
 
     // MARK: files
 
@@ -252,6 +281,7 @@ public sealed class MainWindow : Window
         tempo.Text = loop != null ? Look.Bpm(loop.Target) : "–";
         tempo.Foreground = loop == null ? Look.Faint : Brushes.White;
         detected.Text = loop != null ? "Detected tempo " + Look.Bpm(loop.Original) : "";
+        typeTempo.IsEnabled = typeHint.IsVisible = loop != null;
         reset.IsVisible = loop != null && Math.Abs(loop.Target - loop.Original) > 0.001;
         seekArea.IsVisible = loop != null;
         seek.Tick();
@@ -309,10 +339,7 @@ sealed class Row : Border
         var grid = new Grid { ColumnDefinitions = new("20,*,Auto"), RowDefinitions = new("22,24"), Children = { icon, title, info, Loading, pencil, note } };
         Grid.SetColumn(title, 1); Grid.SetColumn(info, 2); Grid.SetColumn(Loading, 2);
         Grid.SetRow(pencil, 1); Grid.SetRow(note, 1); Grid.SetColumn(note, 1); Grid.SetColumnSpan(note, 2);
-        // the theme paints the box on hover and focus; keep it plain
-        foreach (var key in new[] { "TextControlBackground", "TextControlBackgroundPointerOver", "TextControlBackgroundFocused" }) note.Resources[key] = Brushes.Transparent;
-        foreach (var key in new[] { "TextControlForegroundPointerOver", "TextControlForegroundFocused" }) note.Resources[key] = Look.HotBrush;
-        note.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
+        Look.Plain(note);
         Child = grid;
         note.TextChanged += (_, _) => { if ((note.Text ?? "") != player.Notes.GetValueOrDefault(path, "")) player.SetNote(path, note.Text ?? ""); };
         var remove = new MenuItem { Header = "Remove from list" };

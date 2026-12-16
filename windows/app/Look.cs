@@ -47,6 +47,14 @@ static class Look
         Text = s, FontSize = size, Foreground = color, FontWeight = weight,
         VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
     };
+    /// The theme paints text boxes on hover and focus; keep them plain.
+    public static void Plain(TextBox box)
+    {
+        box.Background = Brushes.Transparent; box.Foreground = HotBrush;
+        foreach (var key in new[] { "TextControlBackground", "TextControlBackgroundPointerOver", "TextControlBackgroundFocused" }) box.Resources[key] = Brushes.Transparent;
+        foreach (var key in new[] { "TextControlForegroundPointerOver", "TextControlForegroundFocused" }) box.Resources[key] = HotBrush;
+        box.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
+    }
     public static string Bpm(double bpm) => bpm.ToString("0.#");
     public static string Clock(double s) { int t = (int)Math.Max(0, s); return $"{t / 60}:{t % 60:00}"; }
     public static string FileName(string path) => System.IO.Path.GetFileNameWithoutExtension(path);

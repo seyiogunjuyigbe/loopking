@@ -101,6 +101,15 @@ Check("typing a note", player.Notes.GetValueOrDefault(a, "").StartsWith("drums +
 Check("typing leaves playback alone", player.Playing && Bpm() == player.Current!.Detected);
 Key(PhysicalKey.Enter); Key(PhysicalKey.ArrowUp); Check("enter hands the keys back", Bpm() == 101, Bpm());
 
+void Type(string text) { Button("Type a tempo"); foreach (var c in text) w.KeyTextInput(c.ToString()); Run(30); }
+Type("92.5"); Shot("5-typing"); Check("a typed tempo waits for enter", Bpm() == 101, Bpm());
+Key(PhysicalKey.Enter); Check("enter applies it", Bpm() == 92.5 && player.Playing, Bpm());
+Key(PhysicalKey.ArrowUp); Check("arrows work again after typing", Bpm() == 94, Bpm());
+Type("120"); Key(PhysicalKey.Escape); Check("esc cancels", Bpm() == 94, Bpm());
+Type("12"); Key(PhysicalKey.Enter); Check("out of range is refused", Bpm() == 94 && player.Status.StartsWith("Type a tempo"), player.Status);
+Type("1"); Button("Play or stop"); Check("clicking away cancels", Bpm() == 94 && !player.Playing, Bpm()); Key(PhysicalKey.Space);
+Type("a b7c5"); Key(PhysicalKey.Enter); Check("letters are ignored", Bpm() == 75, Bpm());
+
 Click(At(RowOf(broken), 60, 12)); Check("a broken file says so and changes nothing", player.Status.StartsWith("Cannot open") && player.Playing && player.Selected == a, player.Status);
 Shot("4-note");
 
