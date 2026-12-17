@@ -72,8 +72,20 @@ public sealed class MainWindow : Window
         var add = new Press("Add loops", Face(Look.Plus, "Add loops", 15, Look.HotBrush, Look.Warm(0.15), 42, 10), AddFiles);
         addFolder = new Press("Add folder", Face(Look.Layers, "Add folder", 15, Look.HotBrush, Look.Warm(0.15), 42, 10), AddFolder);
         adds = new Grid { Children = { add, addFolder } };
-        var side = new Grid { RowDefinitions = new("Auto,*,Auto"), RowSpacing = 10, Margin = new Thickness(12), Children = { top, empty, scroll, adds } };
+        var side = new Grid { RowDefinitions = new("Auto,*,Auto,Auto"), RowSpacing = 10, Margin = new Thickness(12, 12, 12, 8), Children = { top, empty, scroll, adds } };
         Grid.SetRow(empty, 1); Grid.SetRow(scroll, 1); Grid.SetRow(adds, 2);
+        // Drawn in the window, not a window of its own, so playback keeps the keys.
+        var about = new Border { IsVisible = false, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(12, 0, 0, 34),
+                                 Padding = new Thickness(18, 14), CornerRadius = new CornerRadius(12), Background = new SolidColorBrush(Color.FromRgb(44, 44, 50)), BorderBrush = Look.Faint, BorderThickness = new Thickness(1),
+                                 Child = new StackPanel { Spacing = 5, Children = {
+            Look.Text($"LoopKing {typeof(MainWindow).Assembly.GetName().Version?.ToString(2)}", 17, Brushes.White, FontWeight.Bold),
+            Look.Text("Made by Seyi Ogunjuyigbe", 14, Look.HotBrush, FontWeight.SemiBold),
+            Look.Text("© 2026 Seyi Ogunjuyigbe", 12, Look.Grey),
+            Look.Text("GPL v2 or later, no warranty", 12, Look.Grey),
+            Look.Text("Uses the Rubber Band Library", 12, Look.Grey) } } };
+        var aboutButton = new Press("About LoopKing", new Border { Background = Brushes.Transparent, Padding = new Thickness(10, 2), Child = Look.Text("About", 12, Look.Grey) },
+                                    () => about.IsVisible = !about.IsVisible) { HorizontalAlignment = HorizontalAlignment.Center };
+        side.Children.Add(aboutButton); Grid.SetRow(aboutButton, 3);
 
         // MARK: right side
         outputs.SelectionChanged += (_, _) =>
@@ -157,14 +169,18 @@ public sealed class MainWindow : Window
         var halves = new Grid { ColumnDefinitions = new("320,*"), Children = { left, right, edge } };
         halves.ColumnDefinitions[0].MinWidth = 240;
         halves.SizeChanged += (_, e) => halves.ColumnDefinitions[0].MaxWidth = Math.Max(240, Math.Min(e.NewSize.Width / 2, e.NewSize.Width - 560));
-        Content = new Panel { Background = Brushes.Transparent, Children = { halves, dropFrame } };
+        Content = new Panel { Background = Brushes.Transparent, Children = { halves, about, dropFrame } };
 
         // MARK: input
         AddHandler(KeyDownEvent, OnKey, RoutingStrategies.Tunnel);
         AddHandler(KeyUpEvent, (_, e) => held.Remove(e.Key), RoutingStrategies.Tunnel);
         Deactivated += (_, _) => held.Clear();
         // a click anywhere but a note hands the keys back to playback
-        AddHandler(PointerPressedEvent, (_, e) => { if (Inside<TextBox>(e.Source) == null) Focus(); }, RoutingStrategies.Tunnel);
+        AddHandler(PointerPressedEvent, (_, e) =>
+        {
+            if (Inside<TextBox>(e.Source) == null) Focus();
+            if (e.Source is Visual v && v != about && !about.IsVisualAncestorOf(v) && Inside<Press>(v) != aboutButton) about.IsVisible = false;
+        }, RoutingStrategies.Tunnel);
         list.PointerPressed += ListPressed;
         list.PointerMoved += ListMoved;
         list.PointerReleased += ListReleased;

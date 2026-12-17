@@ -237,6 +237,15 @@ Drag(130); Check("drag the edge to widen the list", Math.Abs(Side() - 450) < 3, 
 Drag(600); Check("it stops at half the window", Math.Abs(Side() - 600) < 3, Side()); Shot("14-wide-list");
 w.Width = 880; Run(100); Check("a smaller window leaves room for the player", w.Bounds.Width - Side() >= 559, Side()); Shot("15-narrow-window");
 Drag(-400); Check("the list never gets too narrow", Side() == 240, Side());
+
+// about
+bool About() => w.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Text == "Made by Seyi Ogunjuyigbe" && t.IsEffectivelyVisible);
+if (!player.Playing) { Key(PhysicalKey.Space); Run(50); }
+Check("playing with About closed", player.Playing && !About());
+Button("About LoopKing"); Check("About names the author and the loop plays on", About() && player.Playing); Shot("16-about");
+Key(PhysicalKey.Space); Check("space still stops", !player.Playing && About());
+Button("About LoopKing"); Check("the same button closes it", !About());
+Button("About LoopKing"); Click(At(Named("Fade out"), 5, -8)); Check("a click elsewhere closes it", !About());
 w.Close();
 Console.WriteLine(failures == 0 ? "ALL OK" : $"{failures} FAILED");
 return failures == 0 ? 0 : 1;
