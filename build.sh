@@ -38,6 +38,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSHumanReadableCopyright</key><string>Made by Seyi Ogunjuyigbe
+© 2026 Seyi Ogunjuyigbe. GPL v2 or later, no warranty.
+Uses the Rubber Band Library.</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$APP"

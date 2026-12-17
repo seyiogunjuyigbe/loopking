@@ -8,6 +8,8 @@
     <AssemblyName>LoopKing</AssemblyName>
     <RootNamespace>LoopKing</RootNamespace>
     <Version>1.6.0</Version>
+    <Authors>Seyi Ogunjuyigbe</Authors>
+    <Copyright>© 2026 Seyi Ogunjuyigbe. GPL v2 or later. Uses the Rubber Band Library.</Copyright>
     <ApplicationIcon>icon.ico</ApplicationIcon>
     <InvariantGlobalization>true</InvariantGlobalization>
     <DebugType>none</DebugType>
