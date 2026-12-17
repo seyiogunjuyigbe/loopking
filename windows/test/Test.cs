@@ -101,14 +101,39 @@ Button("Reset speed"); Check("reset speed", Math.Abs(Bpm() - player.Current!.Ori
 Button("Play or stop"); Check("stop button", !player.Playing);
 Button("Play or stop"); Check("play button", player.Playing);
 
-Click(At(RowOf(a), 60, 12)); Check("a click gets the loop ready and waits", player.Selected == a && !player.Playing && player.Position == 0, player.Position);
+// pause
+player.Seek(5); Run(100); Key(PhysicalKey.P); Run(100); double held = player.Position;
+Check("P holds the place", !player.Playing && player.Paused && !player.Sounding && held > 5 && held < 5.5, held); Shot("3-paused");
+Run(300); Check("and stays there", player.Position == held);
+Key(PhysicalKey.Space); Run(100); Check("play carries on from there", player.Playing && !player.Paused && player.Position > held && player.Position < held + 1, player.Position);
+Button("Fade out"); Button("Pause or resume"); Check("pause cuts at once, even with a fade", player.Paused && !player.Sounding);
+Button("Pause or resume"); Check("resume", player.Playing && !player.Paused && player.Position > held); Button("Fade out");
+Key(PhysicalKey.P); player.Seek(9); Run(50); Key(PhysicalKey.P); Run(100); Check("a jump while paused", player.Playing && player.Position >= 9 && player.Position < 10, player.Position);
+Key(PhysicalKey.P); Run(50); Click(At(RowOf(b), 60, 12)); Check("clicking a paused loop takes it back to the start", !player.Paused && !player.Playing && player.Position == 0, player.Position);
+Key(PhysicalKey.P); Check("pause does nothing when stopped", !player.Paused && !player.Playing);
+Key(PhysicalKey.Space); Run(100); Key(PhysicalKey.Space); Run(100); Check("stop still goes back to the start", player.Position == 0 && !player.Paused);
+Key(PhysicalKey.Space); Run(50);
+for (int i = 0; i < 4; i++) { Key(PhysicalKey.T); Run(590); } Check("T taps the tempo", Math.Abs(Bpm() - 98) < 5, Bpm());
+Button("Reset speed");
+
+if (player.Playing) Key(PhysicalKey.Space); Click(At(RowOf(a), 60, 12)); Check("a click gets the loop ready and waits", player.Selected == a && !player.Playing && player.Position == 0, player.Position);
 Run(300); Check("and nothing sounds", !player.Sounding && player.Position == 0); Key(PhysicalKey.Space); Check("space starts it", player.Playing);
-Button("Fade out"); Run(300); Click(At(RowOf(b), 60, 12)); Check("with a fade it stops first", player.Waiting == b && !player.Playing && player.Sounding);
+Button("Fade out"); Run(300); Click(At(RowOf(b), 60, 12)); Check("a click while playing only lines it up", player.Next == b && player.Selected == a && player.Playing); Key(PhysicalKey.Space); Check("with a fade it stops first", player.Waiting == b && !player.Playing && player.Sounding);
 Check("then waits, ready", Until(() => player.Selected == b, 6) && !player.Playing && player.Position == 0 && player.Waiting == null);
-Key(PhysicalKey.Space); Run(300); Click(At(RowOf(a), 60, 12)); Key(PhysicalKey.Space); Check("play pressed during the fade", Until(() => player.Selected == a, 6) && player.Playing);
+Key(PhysicalKey.Space); Run(300); Click(At(RowOf(a), 60, 12)); Key(PhysicalKey.Space); Run(100); Key(PhysicalKey.Space); Check("play pressed during the fade", Until(() => player.Selected == a, 6) && player.Playing);
 Run(100); Click(At(RowOf(b), 60, 12), 2); Check("double-click plays after the fade", Until(() => player.Selected == b, 6) && player.Playing);
 Button("Fade out"); Click(At(RowOf(a), 60, 12), 2); Check("double-click plays at once", player.Selected == a && player.Playing);
-Click(At(RowOf(b), 60, 12)); Check("still off", !player.Playing); Button("Autoplay"); Click(At(RowOf(b), 60, 12)); Check("autoplay starts the open loop", player.Autoplay && player.Playing && player.Selected == b);
+player.Seek(3); Run(50); Click(At(RowOf(b), 60, 12)); Check("the music carries on", player.Playing && player.Selected == a && player.Next == b && player.Position > 3, player.Position);
+Click(At(RowOf(a), 60, 12)); Check("clicking the playing loop forgets the next", player.Playing && player.Next == null && player.Position > 3);
+Check("no headphone buttons at first", !Named("Preview Second 120").IsEffectivelyVisible);
+player.ChoosePreview(""); player.SetNote(b, "Soft, build on the last chorus"); Run(50); Click(At(RowOf(b), 60, 12)); Button("Preview Second 120"); Run(300);
+Check("a preview plays next to the loop", player.Previewing == b && player.PreviewPosition > 0.1 && sound.Cue > 0.2 && player.Playing && player.Selected == a && player.Next == b, player.PreviewPosition); Shot("3-next-preview");
+Button("Preview Second 120"); Run(300); Check("the same button ends it", player.Previewing == null && player.Playing && sound.Previews == 0);
+sound.Fire([new("x", "Headphones")]); Run(600); player.ChoosePreview("x"); Run(50); Button("Preview First 100"); Run(100); Check("on the chosen output", sound.CueOn == "x" && player.Previewing == a);
+int starts = sound.Starts; sound.Fire([new("x", "Headphones"), new("y", "More")]); Run(600); Check("plugging something in does not restart the loop", sound.Starts == starts && player.Previewing == a);
+sound.Fire([]); Run(800); Check("unplugged: the preview ends and stays out of the PA", player.PreviewId == null && player.Previewing == null && sound.Previews == 0 && player.Playing);
+player.ChoosePreview(""); Click(At(RowOf(b), 60, 12)); Button("Preview Second 120"); Key(PhysicalKey.Space); Run(300); Check("stop opens the next, ready", player.Selected == b && !player.Playing && player.Next == null && player.Position == 0 && player.Previewing == null);
+player.ChoosePreview(null); player.SetNote(b, ""); Click(At(RowOf(b), 60, 12)); Check("still off", !player.Playing); Button("Autoplay"); Click(At(RowOf(b), 60, 12)); Check("autoplay starts the open loop", player.Autoplay && player.Playing && player.Selected == b);
 Click(At(RowOf(a), 60, 12)); Check("autoplay: click switches, keeps playing, at original speed", player.Selected == a && player.Playing && Bpm() == player.Current!.Detected);
 sound.Level = 0; Run(800); Check("sound comes out", sound.Level > 0.2, sound.Level);
 
@@ -253,21 +278,25 @@ return failures == 0 ? 0 : 1;
 sealed class TestOutput : IOutput
 {
     public event Action? Changed;
-    public float Level; public string? Last;
+    public float Level, Cue; public string? Last, CueOn; public int Starts, Previews;
     List<Device> devices = [];
-    CoreSound? source;
+    CoreSound? source, cue; readonly object gate = new();
     public TestOutput() => new Thread(() =>     // pulls 10 ms at a time, in real time
     {
-        var buffer = new float[960]; var sw = Stopwatch.StartNew(); long blocks = 0;
+        var buffer = new float[960]; var other = new float[960]; var sw = Stopwatch.StartNew(); long blocks = 0;
         while (true)
         {
             if (blocks * 10 > sw.ElapsedMilliseconds) { Thread.Sleep(1); continue; }
             blocks++;
             source?.Read(buffer, 0, buffer.Length);
             Level = Math.Max(Level, buffer.Max());
+            lock (gate) if (cue != null) { cue.Read(other, 0, other.Length); Cue = Math.Max(Cue, other.Max()); }
         }
     }) { IsBackground = true }.Start();
     public List<Device> Devices() => devices;
-    public void Start(string? id, Core core) { Last = id; source ??= new CoreSound(core); }
+    public void Start(string? id, Core core) { Last = id; Starts++; source ??= new CoreSound(core); }
+    public bool IsOn(string? id) => Last == id;
+    public IDisposable Preview(string? id, Core core, Action lost) { lock (gate) { cue = new CoreSound(core); CueOn = id; Cue = 0; Previews++; } return new End(this); }
+    sealed class End(TestOutput o) : IDisposable { public void Dispose() { lock (o.gate) { o.cue = null; o.Previews--; } } }
     public void Fire(List<Device> now) { devices = now; Changed?.Invoke(); }
 }

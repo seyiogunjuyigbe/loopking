@@ -6,6 +6,7 @@ EXPORTS
   lp_set_tempo
   lp_play
   lp_stop
+  lp_pause
   lp_is_playing
   lp_seek
   lp_position

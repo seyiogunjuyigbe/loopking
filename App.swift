@@ -110,7 +110,64 @@ func outputDevices() -> [OutputDevice] {
         var name: Unmanaged<CFString>?
         var len = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         guard AudioObjectGetPropertyData(id, &n, 0, nil, &len, &name) == noErr, let s = name else { return nil }
-        return OutputDevice(id: id, name: s.takeRetainedValue() as String)
+        let text = s.takeRetainedValue() as String
+        if text.hasPrefix("CADefaultDeviceAggregate") { return nil }      // the system's own helper, not an output
+        return OutputDevice(id: id, name: text)
+    }
+}
+
+/// Plays one loop on an output of its own, apart from the player, for a listen before it goes live.
+final class Preview {
+    private let core = lp_create(Int32(sampleRate))!
+    private let engine = AVAudioEngine()
+    private var device: AudioDeviceID
+    private var observer: NSObjectProtocol?
+
+    init(_ loop: Loop, on device: AudioDeviceID, lost: @escaping () -> Void) throws {
+        self.device = device
+        if let stems = loop.stems { lp_load_stems(core, stems.raw) } else { lp_load(core, loop.left, loop.right, loop.frames) }
+        lp_set_tempo(core, loop.original, loop.target)
+        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
+        let source = AVAudioSourceNode(format: format) { [core] _, _, frames, list in
+            let b = UnsafeMutableAudioBufferListPointer(list)
+            lp_render(core, b[0].mData!.assumingMemoryBound(to: Float.self),
+                      b[1].mData!.assumingMemoryBound(to: Float.self), Int32(frames))
+            return noErr
+        }
+        try aim()
+        engine.attach(source)
+        engine.connect(source, to: engine.mainMixerNode, format: format)
+        try engine.start()
+        lp_play(core)
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                guard let self = self, !self.engine.isRunning else { return }
+                do { try self.aim(); try self.engine.start() } catch { lost() }
+            }
+        }
+    }
+    deinit {
+        if let o = observer { NotificationCenter.default.removeObserver(o) }
+        engine.stop()
+        lp_destroy(core)
+    }
+
+    /// This output or none: a preview must never turn up in the PA by itself.
+    private func aim() throws {
+        guard let unit = engine.outputNode.audioUnit,
+              outputDevices().contains(where: { $0.id == device }),
+              AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                   &device, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr else {
+            throw NSError(domain: "LoopKing", code: 2, userInfo: [NSLocalizedDescriptionKey: "that output is not available"])
+        }
+    }
+
+    /// Ends without a click, then lets go of the audio.
+    func stop() {
+        lp_pause(core)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { withExtendedLifetime(self) {} }
     }
 }
 
@@ -126,11 +183,17 @@ final class Player: ObservableObject {
     let loading = Loading()
     @Published var waiting: String?                 // picked while still loading: opens when ready
     private var playWhenReady = false
+    @Published var next: String?                    // clicked while another loop plays: opens when that one stops
     @Published var autoplay = false                 // a click on a loop also starts it
     private var switchBy: Date?                     // set while the old loop fades out before the next one
     @Published var playing = false
+    @Published var paused = false                   // holding its place: play carries on from there
     @Published var devices: [OutputDevice] = []
     @Published var deviceChoice: AudioDeviceID = 0 { didSet { restartEngine() } }   // 0 = system default
+    @Published var previewChoice: AudioDeviceID? { didSet { stopPreview() } }       // nil = off, 0 = same as the output
+    @Published var previewing: String?
+    private var preview: Preview?
+    private var outputID = AudioDeviceID(0)         // where the sound goes now
     @Published var status = ""
     @Published var typedTempo: String?     // set while a tempo is being typed
     @Published var typingInto = Field.target
@@ -173,10 +236,11 @@ final class Player: ObservableObject {
             AudioObjectAddPropertyListenerBlock(system, &a, DispatchQueue.main) { [weak self] _, _ in
                 guard let self = self else { return }
                 self.devices = outputDevices()
+                if let p = self.previewChoice, p != 0, !self.devices.contains(where: { $0.id == p }) { self.previewChoice = nil }
                 if self.deviceChoice != 0 && !self.devices.contains(where: { $0.id == self.deviceChoice }) {
                     self.deviceChoice = 0      // unplugged: fall back to the system output
-                } else {
-                    self.restartEngine()
+                } else if !self.engine.isRunning || self.outputID != (self.deviceChoice != 0 ? self.deviceChoice : defaultOutput()) {
+                    self.restartEngine()       // otherwise plugging in headphones would interrupt the loop
                 }
             }
         }
@@ -190,6 +254,8 @@ final class Player: ObservableObject {
         engine = AVAudioEngine()
 
         var id = deviceChoice != 0 ? deviceChoice : defaultOutput()
+        if id != outputID && previewChoice == 0 { stopPreview() }
+        outputID = id
         if let unit = engine.outputNode.audioUnit {
             AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                  &id, UInt32(MemoryLayout<AudioDeviceID>.size))
@@ -219,6 +285,22 @@ final class Player: ObservableObject {
         }
     }
 
+    func togglePreview(_ path: String) {
+        let stopping = previewing == path
+        stopPreview()
+        guard !stopping, let choice = previewChoice, let loop = loops[path] else { return }
+        do {
+            preview = try Preview(loop, on: choice != 0 ? choice : outputID) { [weak self] in self?.stopPreview() }
+            previewing = path
+            status = ""
+        } catch { status = "Preview failed: \(error.localizedDescription)" }
+    }
+    func stopPreview() {
+        preview?.stop()
+        preview = nil
+        previewing = nil
+    }
+
     var current: Loop? { selected.flatMap { loops[$0] } }
     func add(_ urls: [URL]) {
         if !multitrack && urls.contains(where: \.hasDirectoryPath) { status = "Switch to Multitrack to add a folder of stems" }
@@ -235,6 +317,8 @@ final class Player: ObservableObject {
         meters[path] = nil
         stale.remove(path)
         if waiting == path { waiting = nil }
+        if next == path { next = nil }
+        if previewing == path { stopPreview() }
         release()
     }
     func move(_ from: IndexSet, _ to: Int) { paths.move(fromOffsets: from, toOffset: to) }
@@ -270,6 +354,8 @@ final class Player: ObservableObject {
         meters = [:]
         stale = []
         waiting = nil
+        next = nil
+        stopPreview()
         let entries = text.split(separator: "\n").map {
             $0.split(separator: "\t", maxSplits: 1).map(String.init)
         }
@@ -291,7 +377,7 @@ final class Player: ObservableObject {
         release()
         guard loading.path == nil else { return }
         func unread(_ p: String) -> Bool { (loops[p] == nil && failed[p] == nil) || stale.contains(p) }
-        guard let path = waiting.flatMap({ unread($0) ? $0 : nil }) ?? selected.flatMap({ stale.contains($0) ? $0 : nil }) ?? paths.first(where: unread) else { return }
+        guard let path = waiting.flatMap({ unread($0) ? $0 : nil }) ?? selected.flatMap({ stale.contains($0) ? $0 : nil }) ?? next.flatMap({ unread($0) ? $0 : nil }) ?? paths.first(where: unread) else { return }
         loading.fraction = 0
         loading.path = path
         let setup = setups[path] ?? Setup()
@@ -315,7 +401,8 @@ final class Player: ObservableObject {
                         self.status = "Could not read it again: \(error.localizedDescription)"
                     case .failure(let error): self.failed[path] = error.localizedDescription
                     }
-                    if self.waiting == path { self.open(path, play: self.playWhenReady) }
+                    if self.waiting == path { self.go(path, play: self.playWhenReady) }
+                    if self.failed[path] != nil && self.next == path { self.next = nil }
                 }
                 self.preload()
             }
@@ -459,10 +546,22 @@ final class Player: ObservableObject {
                     detected: bpm, peaks: peaks, original: bpm, target: bpm)
     }
 
-    /// Click gets a loop ready at 0:00, double-click (or Autoplay) also plays it. If the file is still loading
-    /// this happens when it is ready, and whatever is playing carries on until then.
+    /// Click gets a loop ready at 0:00, double-click (or Autoplay) also plays it.
+    /// While another loop plays, a click only lines it up: the music carries on.
     func open(_ path: String, play: Bool) {
         NSApp.keyWindow?.makeFirstResponder(nil)    // hand the keys back to playback
+        if !play && playing && path != selected && path != waiting {
+            if let reason = failed[path] { status = "Cannot open this file: \(reason)"; return }
+            status = ""
+            next = path
+            return
+        }
+        go(path, play: play)
+    }
+
+    /// If the file is still loading this happens when it is ready, and whatever is playing carries on until then.
+    private func go(_ path: String, play: Bool) {
+        next = nil
         // the list may send the same pick twice; that must not undo a double-click
         let play = play || (waiting == path && playWhenReady)
         waiting = nil
@@ -475,6 +574,7 @@ final class Player: ObservableObject {
         }
         if path == selected {
             if switchBy != nil { switchBy = nil; if playing { lp_resume(core) } }     // changed your mind: stay
+            if paused { paused = false; seek(0) }
         } else if switchBy != nil || (fadeOut && selected != nil && lp_is_sounding(core) != 0) {
             waiting = path
             playWhenReady = play
@@ -508,6 +608,8 @@ final class Player: ObservableObject {
         guard let loop = loops[path] else { return }
         status = ""
         typedTempo = nil
+        paused = false
+        if previewing == path { stopPreview() }      // it is live now
         selected = path
         release()
         let resume = playing
@@ -525,9 +627,23 @@ final class Player: ObservableObject {
             if waiting != nil { playWhenReady = true }
             return
         }
+        let after = playing ? next : nil
+        next = nil
+        if let path = after, loops[path] != nil { go(path, play: false); return }
         playing.toggle()
         playWhenReady = playing      // also for a loop still loading or waiting for a fade
-        if switchBy == nil { if playing { lp_play(core) } else { lp_stop(core) } }
+        if switchBy == nil { if !playing { lp_stop(core) } else if paused { lp_resume(core) } else { lp_play(core) } }
+        paused = false
+        if let path = after { waiting = path }      // still loading
+    }
+
+    /// Holds the place in the loop. Again, or play, carries on from there.
+    func pause() {
+        guard playing, switchBy == nil else { if paused { toggle() }; return }
+        playing = false
+        playWhenReady = false
+        paused = true
+        lp_pause(core)
     }
 
     private func update(_ change: (inout Loop) -> Void) {
@@ -617,6 +733,7 @@ final class Player: ObservableObject {
         case "=", "+": step(1); return true
         case "-", "_": step(-1); return true
         case "t", "T": if !event.isARepeat { tap(at: event.timestamp) }; return true
+        case "p", "P": if !event.isARepeat { pause() }; return true
         default: break
         }
         switch event.keyCode {
@@ -665,6 +782,28 @@ struct PlainSelection: NSViewRepresentable {
     }
     func makeNSView(context: Context) -> Probe { Probe() }
     func updateNSView(_ view: Probe, context: Context) { view.apply() }
+}
+
+/// A real button, so the list does not take the click for a pick.
+struct PreviewButton: NSViewRepresentable {
+    let on: Bool
+    let action: () -> Void
+    final class Target: NSObject { var action = {}; @objc func press() { action() } }
+    func makeCoordinator() -> Target { Target() }
+    func makeNSView(context: Context) -> NSButton {
+        let b = NSButton(title: "", target: context.coordinator, action: #selector(Target.press))
+        b.isBordered = false
+        b.imagePosition = .imageOnly
+        b.refusesFirstResponder = true
+        return b
+    }
+    func updateNSView(_ b: NSButton, context: Context) {
+        context.coordinator.action = action
+        b.isEnabled = context.environment.isEnabled
+        b.image = NSImage(systemSymbolName: on ? "stop.circle.fill" : "headphones", accessibilityDescription: on ? "Stop preview" : "Preview")
+        b.contentTintColor = on ? NSColor(Color.hot) : .secondaryLabelColor
+        b.toolTip = on ? "Stop the preview" : "Listen to this loop in the preview output"
+    }
 }
 
 extension View {
@@ -754,6 +893,17 @@ struct ContentView: View {
             } else {
                 list
             }
+            HStack(spacing: 8) {
+                Image(systemName: "headphones").foregroundColor(player.previewChoice == nil ? .secondary : .hot)
+                Text("Preview").font(.system(size: 13, weight: .medium)).foregroundColor(.secondary).fixedSize()
+                Picker("Preview output", selection: $player.previewChoice) {
+                    Text("Off").tag(AudioDeviceID?.none)
+                    Text("Same as output").tag(AudioDeviceID?.some(0))
+                    ForEach(player.devices) { Text($0.name).tag(AudioDeviceID?.some($0.id)) }
+                }.labelsHidden().focusable(false)
+            }
+            .padding(.horizontal, 4)
+            .help("Where to listen to a loop before it goes live. Adds a headphone button to every loop in the list")
             Button { importing = true } label: {
                 Label("Add loops", systemImage: "plus").font(.headline).foregroundColor(.hot)
                     .frame(maxWidth: .infinity).frame(height: 42)
@@ -766,7 +916,7 @@ struct ContentView: View {
 
     var list: some View {
         List(selection: Binding<String?>(get: { player.waiting ?? player.selected },
-                                         set: { if let p = $0, !clickedNote { player.open(p, play: player.autoplay) } })) {
+                                         set: { if let p = $0, !clickedControl { player.open(p, play: player.autoplay) } })) {
             ForEach(player.paths, id: \.self) { path in
                 row(path).tag(path).background(PlainSelection()).listRowBackground(rowBack(path)).noSeparator()
             }
@@ -776,11 +926,11 @@ struct ContentView: View {
         .padding(.horizontal, -10)
     }
 
-    /// Writing a note on another loop must not touch the one that is playing.
-    var clickedNote: Bool {
+    /// Writing a note on another loop, or previewing it, must not touch the one that is playing.
+    var clickedControl: Bool {
         guard let e = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(e.type) else { return false }
         var view = e.window?.contentView?.hitTest(e.locationInWindow)
-        while let v = view { if v is NSTextField || v is NSTextView { return true }; view = v.superview }
+        while let v = view { if v is NSTextField || v is NSTextView || v is NSButton { return true }; view = v.superview }
         return false
     }
 
@@ -805,12 +955,17 @@ struct ContentView: View {
         let open = path == player.selected
         let noted = !(player.notes[path] ?? "").isEmpty
         return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
             HStack {
                 Image(systemName: open && player.playing ? "speaker.wave.2.fill" : player.loops[path]?.stems != nil ? "square.stack.3d.up.fill" : "music.note")
                     .foregroundColor(open ? .hot : .secondary)
                     .frame(width: 18)
                 Text(fileName(path)).font(.system(size: 14, weight: .semibold)).foregroundColor(.primary).lineLimit(1)
-                Spacer()
+                Spacer(minLength: 4)
+                if player.next == path {
+                    Text("NEXT").font(.system(size: 10, weight: .heavy)).foregroundColor(.black).fixedSize()
+                        .padding(.horizontal, 6).padding(.vertical, 2).background(Capsule().fill(Color.hot))
+                }
                 if let loop = player.loops[path], !player.stale.contains(path) {
                     Text("\(String(format: "%.0f", loop.target)) · \(clockText(Double(loop.frames) / sampleRate * loop.original / loop.target))")
                         .foregroundColor(open ? .hot : .secondary).monospacedDigit()
@@ -823,7 +978,12 @@ struct ContentView: View {
             .contentShape(Rectangle())
             .simultaneousGesture(TapGesture(count: 2).onEnded { player.open(path, play: true) })
             // the list says nothing when the row it has selected is clicked again
-            .simultaneousGesture(TapGesture().onEnded { if player.autoplay || path != (player.waiting ?? player.selected) { player.open(path, play: player.autoplay) } })
+            .simultaneousGesture(TapGesture().onEnded { if player.autoplay || player.next != nil || path != (player.waiting ?? player.selected) { player.open(path, play: player.autoplay) } })
+            if player.previewChoice != nil {
+                PreviewButton(on: player.previewing == path) { player.togglePreview(path) }
+                    .frame(width: 26, height: 20).disabled(player.loops[path] == nil).opacity(player.loops[path] == nil ? 0.3 : 1)
+            }
+            }
             HStack {
                 Image(systemName: "square.and.pencil").font(.system(size: 11))
                     .foregroundColor(noted ? .hot : .secondary).frame(width: 18)
@@ -914,8 +1074,18 @@ struct ContentView: View {
                     }
                     .buttonStyle(Press()).focusable(false).padding(.horizontal, 8)
                     .accessibilityLabel(player.playing ? "Stop" : "Play")
-                    Text(player.playing ? "Stop" : "Play").font(.system(size: 13, weight: .medium))
-                        .foregroundColor(.secondary).accessibilityHidden(true)
+                    Button { player.pause() } label: {
+                        HStack(spacing: 6) {
+                            Text(player.paused ? "Resume" : "Pause").foregroundColor(player.paused ? .black : .white)
+                            Text("P").foregroundColor(player.paused ? .black.opacity(0.55) : .secondary)
+                        }
+                        .font(.system(size: 13, weight: .semibold)).fixedSize()
+                        .frame(width: 96, height: 28)
+                        .background(Capsule().fill(player.paused ? Color.hot : Color.raised)).contentShape(Capsule())
+                    }
+                    .buttonStyle(Press()).focusable(false).disabled(!player.playing && !player.paused)
+                    .opacity(player.playing || player.paused ? 1 : 0.4)
+                    .help("Hold your place in the loop, or press P").accessibilityLabel(player.paused ? "Resume" : "Pause")
                 }
                 step("+1", 1)
                 step("+5", 5)
@@ -936,11 +1106,23 @@ struct ContentView: View {
                     Text("\(ready ? "Next:" : "Loading") \(fileName(path))").lineLimit(1).foregroundColor(.secondary)
                     if !ready { LoadingBar(loading: player.loading, path: path).frame(width: 160) }
                 }.font(.caption).frame(height: 16)
+            } else if let path = player.next, player.status.isEmpty {
+                HStack(spacing: 6) {
+                    Text("Next:").foregroundColor(.hot)
+                    Text(nextText(path)).foregroundColor(.white)
+                }.font(.system(size: 13, weight: .semibold)).lineLimit(1).frame(height: 16)
             } else {
                 Text(player.status).foregroundColor(.red).font(.callout).lineLimit(1).frame(height: 16)
             }
         }
         .padding(16)
+    }
+
+    func nextText(_ path: String) -> String {
+        var parts = [fileName(path)]
+        if let l = player.loops[path] { parts += [bpmText(l.target) + " BPM", clockText(Double(l.frames) / sampleRate * l.original / l.target)] } else { parts.append("loading") }
+        if let note = player.notes[path], !note.isEmpty { parts.append(note) }
+        return parts.joined(separator: " · ")
     }
 
     /// Detected tempo, and a way back to it once the tempo has been moved.
@@ -1193,8 +1375,12 @@ struct TempoNumber: View {
                 }
                 .buttonStyle(Press()).focusable(false).disabled(loop == nil).help("Click to type a tempo")
                 Button { player.tap(at: NSApp.currentEvent?.timestamp ?? ProcessInfo.processInfo.systemUptime) } label: {
-                    Text("Tap").font(.system(size: 15, weight: .bold, design: .rounded)).foregroundColor(.white)
-                        .frame(width: 56, height: 40)
+                    HStack(spacing: 6) {
+                        Text("Tap").foregroundColor(.white)
+                        Text("T").foregroundColor(.secondary)
+                    }
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .frame(width: 68, height: 40)
                         .background(RoundedRectangle(cornerRadius: 10).fill(Color.raised)).contentShape(Rectangle())
                 }
                 .buttonStyle(Press()).focusable(false).disabled(loop == nil).help("Tap the beat to set the tempo, or press T")

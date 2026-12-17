@@ -25,6 +25,8 @@ public sealed class App : Application
 /// Lets the screen run on other systems while developing. Makes no sound.
 public sealed class NoOutput : IOutput
 {
+    public bool IsOn(string? id) => true;
+    public IDisposable Preview(string? id, Core core, Action lost) => throw new NotSupportedException("no sound here");
     public event Action? Changed { add { } remove { } }
     public List<Device> Devices() => [];
     public void Start(string? id, Core core) { }

@@ -22,18 +22,23 @@ public sealed class MainWindow : Window
     readonly Press save;
     readonly Border glow, dropFrame, noteBox;
     readonly ComboBox outputs = new() { Focusable = false, Width = 240, Background = Look.Raised, BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(8) };
+    readonly ComboBox previews = new() { Focusable = false, MinHeight = 0, Height = 30, Padding = new Thickness(12, 0, 0, 0), HorizontalAlignment = HorizontalAlignment.Stretch, Background = Look.Raised,
+                                         BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(8) };
+    readonly Viewbox previewIcon = Look.Icon(Look.Head, 16, Look.Grey);
     readonly TextBlock name = Look.Text("", 28, Brushes.White, FontWeight.Bold), note = Look.Text("", 21, Look.HotBrush, FontWeight.SemiBold);
     readonly TextBlock tempo = Look.Text("", 88, Brushes.White, FontWeight.ExtraBold), detected = Look.Text("", 14, Look.Grey);
     readonly TextBox typed = new() { FontSize = 88, FontWeight = FontWeight.ExtraBold, Width = 270, MaxLength = 5, Padding = new Thickness(0), MinHeight = 0,
                                      TextAlignment = TextAlignment.Right, BorderThickness = new Thickness(0), IsVisible = false };
     readonly Viewbox typeHint = Look.Icon(Look.Pencil, 17, Look.Grey);
     readonly Press typeTempo;
-    readonly TextBlock playWord = Look.Text("Play", 13, Look.Grey), status = Look.Text("", 14, Look.Bad), loadingName = Look.Text("", 13, Look.Grey);
+    readonly TextBlock pauseWord = Look.Text("Pause", 13, Brushes.White, FontWeight.SemiBold), pauseKey = Look.Text("P", 13, Look.Grey, FontWeight.SemiBold), status = Look.Text("", 14, Look.Bad), loadingName = Look.Text("", 13, Look.Grey);
     readonly LoadingBar loading = new() { Width = 160 };
+    readonly TextBlock nextText = Look.Text("", 13, Brushes.White, FontWeight.SemiBold);
+    readonly Grid nextLine = new() { ColumnDefinitions = new("Auto,Auto"), ColumnSpacing = 6, HorizontalAlignment = HorizontalAlignment.Center };
     readonly StackPanel loadingLine = new() { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Center };
     readonly Viewbox playIcon = Look.Icon(Look.Play, 46, Brushes.Black, true);
-    readonly Border playFace;
-    readonly Press reset;
+    readonly Border playFace, pauseFace;
+    readonly Press reset, pause;
     readonly Control seekArea, buttons;
     readonly Column middle;
     readonly SeekBar seek;
@@ -72,8 +77,18 @@ public sealed class MainWindow : Window
         var add = new Press("Add loops", Face(Look.Plus, "Add loops", 15, Look.HotBrush, Look.Warm(0.15), 42, 10), AddFiles);
         addFolder = new Press("Add folder", Face(Look.Layers, "Add folder", 15, Look.HotBrush, Look.Warm(0.15), 42, 10), AddFolder);
         adds = new Grid { Children = { add, addFolder } };
-        var side = new Grid { RowDefinitions = new("Auto,*,Auto,Auto"), RowSpacing = 10, Margin = new Thickness(12, 12, 12, 8), Children = { top, empty, scroll, adds } };
-        Grid.SetRow(empty, 1); Grid.SetRow(scroll, 1); Grid.SetRow(adds, 2);
+        var previewWord = Look.Text("Preview", 13, Look.Grey);
+        var previewLine = new Grid { ColumnDefinitions = new("Auto,Auto,*"), ColumnSpacing = 8, Margin = new Thickness(4, 0, 0, 0), Children = { previewIcon, previewWord, previews } };
+        Grid.SetColumn(previewWord, 1); Grid.SetColumn(previews, 2);
+        ToolTip.SetTip(previewLine, "Where to listen to a loop before it goes live. Adds a headphone button to every loop in the list");
+        previews.SelectionChanged += (_, _) =>
+        {
+            if (filling || previews.SelectedIndex < 0) return;
+            player.ChoosePreview(previews.SelectedIndex switch { 0 => null, 1 => "", var i => player.Devices[i - 2].Id });
+            Focus();
+        };
+        var side = new Grid { RowDefinitions = new("Auto,*,Auto,Auto,Auto"), RowSpacing = 10, Margin = new Thickness(12, 12, 12, 8), Children = { top, empty, scroll, previewLine, adds } };
+        Grid.SetRow(empty, 1); Grid.SetRow(scroll, 1); Grid.SetRow(previewLine, 2); Grid.SetRow(adds, 3);
         // Drawn in the window, not a window of its own, so playback keeps the keys.
         var about = new Border { IsVisible = false, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(12, 0, 0, 34),
                                  Padding = new Thickness(18, 14), CornerRadius = new CornerRadius(12), Background = new SolidColorBrush(Color.FromRgb(44, 44, 50)), BorderBrush = Look.Faint, BorderThickness = new Thickness(1),
@@ -85,7 +100,7 @@ public sealed class MainWindow : Window
             Look.Text("Uses the Rubber Band Library", 12, Look.Grey) } } };
         var aboutButton = new Press("About LoopKing", new Border { Background = Brushes.Transparent, Padding = new Thickness(10, 2), Child = Look.Text("About", 12, Look.Grey) },
                                     () => about.IsVisible = !about.IsVisible) { HorizontalAlignment = HorizontalAlignment.Center };
-        side.Children.Add(aboutButton); Grid.SetRow(aboutButton, 3);
+        side.Children.Add(aboutButton); Grid.SetRow(aboutButton, 4);
 
         // MARK: right side
         outputs.SelectionChanged += (_, _) =>
@@ -113,8 +128,9 @@ public sealed class MainWindow : Window
         typed.LostFocus += (_, _) => StopTyping();      // only Enter applies it
         typed.Tag = (Action<string>)player.TypeTempo;
         Look.Digits(typed);
-        var tapWord = Look.Text("Tap", 15, Brushes.White, FontWeight.Bold); tapWord.HorizontalAlignment = HorizontalAlignment.Center;
-        tap = new Press("Tap tempo", new Border { Width = 56, Height = 40, CornerRadius = new CornerRadius(10), Background = Look.Raised, Child = tapWord }, player.TapNow)
+        var tapWord = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, HorizontalAlignment = HorizontalAlignment.Center,
+                                       Children = { Look.Text("Tap", 15, Brushes.White, FontWeight.Bold), Look.Text("T", 15, Look.Grey, FontWeight.Bold) } };
+        tap = new Press("Tap tempo", new Border { Width = 68, Height = 40, CornerRadius = new CornerRadius(10), Background = Look.Raised, Child = tapWord }, player.TapNow)
             { VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 12) };
         ToolTip.SetTip(tap, "Tap the beat to set the tempo, or press T");
         var tempoRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Height = 92, HorizontalAlignment = HorizontalAlignment.Center, Children = { typeTempo, typed, unit, typeHint, tap } };
@@ -134,12 +150,17 @@ public sealed class MainWindow : Window
         playFace = new Border { Width = 108, Height = 108, CornerRadius = new CornerRadius(54), Child = playIcon, Background = new LinearGradientBrush {
             StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative), EndPoint = new RelativePoint(0, 1, RelativeUnit.Relative),
             GradientStops = { new GradientStop(Color.FromRgb(255, 184, 64), 0), new GradientStop(Look.Hot, 1) } } };
-        playWord.HorizontalAlignment = HorizontalAlignment.Center;
-        var play = new StackPanel { Spacing = 6, Margin = new Thickness(8, 0), Children = { new Press("Play or stop", playFace, player.Toggle), playWord } };
+        pauseFace = new Border { Width = 96, Height = 28, CornerRadius = new CornerRadius(14), Child = new StackPanel {
+            Orientation = Orientation.Horizontal, Spacing = 6, HorizontalAlignment = HorizontalAlignment.Center, Children = { pauseWord, pauseKey } } };
+        pause = new Press("Pause or resume", pauseFace, player.Pause) { HorizontalAlignment = HorizontalAlignment.Center };
+        ToolTip.SetTip(pause, "Hold your place in the loop, or press P");
+        var play = new StackPanel { Spacing = 6, Margin = new Thickness(8, 0), Children = { new Press("Play or stop", playFace, player.Toggle), pause } };
         buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, HorizontalAlignment = HorizontalAlignment.Center,
                                    Children = { Step("−5", -5), Step("−1", -1), play, Step("+1", 1), Step("+5", 5) } };
         status.HorizontalAlignment = HorizontalAlignment.Center;
         loadingLine.Children.AddRange([loadingName, loading]);
+        nextText.MaxWidth = 460; Grid.SetColumn(nextText, 1);
+        nextLine.Children.AddRange([Look.Text("Next:", 13, Look.HotBrush, FontWeight.SemiBold), nextText]);
 
         meter.SelectionChanged += (_, _) => { if (!filling && meter.SelectedIndex >= 0) { player.Meter = Meter.All[meter.SelectedIndex]; Focus(); } };
         ToolTip.SetTip(meter, "Time signature");
@@ -150,8 +171,8 @@ public sealed class MainWindow : Window
             Pill("Fade out", $"Fade out over {Player.FadeSeconds} seconds", () => player.FadeOut, v => player.FadeOut = v) } };
         middle = new Column(stems) { Children = { name, noteBox, tempoRow, tempoLine, seek, stems, seekArea, stemNote } };
         var main = new Grid { RowDefinitions = new("Auto,*,Auto,Auto,20"), RowSpacing = 12, Margin = new Thickness(16),
-                              Children = { modes, output, middle, buttons, extras, status, loadingLine } };
-        Grid.SetRow(middle, 1); Grid.SetRow(buttons, 2); Grid.SetRow(extras, 3); Grid.SetRow(status, 4); Grid.SetRow(loadingLine, 4);
+                              Children = { modes, output, middle, buttons, extras, status, loadingLine, nextLine } };
+        Grid.SetRow(middle, 1); Grid.SetRow(buttons, 2); Grid.SetRow(extras, 3); Grid.SetRow(status, 4); Grid.SetRow(loadingLine, 4); Grid.SetRow(nextLine, 4);
 
         // Glows while playing, so the state reads at a glance.
         glow = new Border { Opacity = 0, IsHitTestVisible = false, Background = new RadialGradientBrush {
@@ -230,7 +251,7 @@ public sealed class MainWindow : Window
             return;
         }
         if ((e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta)) != 0) return;
-        if (e.Key is Key.Space or Key.T && !held.Add(e.Key)) { e.Handled = true; return; }     // a held pedal must not flutter
+        if (e.Key is Key.Space or Key.T or Key.P && !held.Add(e.Key)) { e.Handled = true; return; }     // a held pedal must not flutter
         if (player.Press(e.Key, e.KeySymbol)) e.Handled = true;
     }
 
@@ -262,7 +283,7 @@ public sealed class MainWindow : Window
         if (f?.TryGetLocalPath() is { } path) player.SaveList(path);
     }
 
-    // MARK: list. Click opens (and plays with Autoplay on), double-click plays, dragging reorders.
+    // MARK: list. Click opens (and plays with Autoplay on) or lines up the next loop, double-click plays, dragging reorders.
 
     string? pressed;
     Point pressedAt;
@@ -354,6 +375,10 @@ public sealed class MainWindow : Window
         string[] names = ["System default", .. player.Devices.Select(d => d.Name)];
         if (outputs.ItemsSource is not string[] old || !old.SequenceEqual(names)) outputs.ItemsSource = names;
         outputs.SelectedIndex = player.DeviceId == null ? 0 : 1 + player.Devices.FindIndex(d => d.Id == player.DeviceId);
+        names = ["Off", "Same as output", .. player.Devices.Select(d => d.Name)];
+        if (previews.ItemsSource is not string[] was || !was.SequenceEqual(names)) previews.ItemsSource = names;
+        previews.SelectedIndex = player.PreviewId switch { null => 0, "" => 1, var id => 2 + player.Devices.FindIndex(d => d.Id == id) };
+        Look.Set(previewIcon, Look.Head, player.PreviewId == null ? Look.Grey : Look.HotBrush);
         filling = false;
 
         var loop = player.Current;
@@ -396,15 +421,29 @@ public sealed class MainWindow : Window
         glow.Opacity = player.Playing ? 1 : 0;
         Look.Set(playIcon, player.Playing ? Look.Stop : Look.Play, Brushes.Black, true);
         playFace.BoxShadow = player.Playing ? new BoxShadows(new BoxShadow { Blur = 44, Color = Color.FromArgb(153, 255, 148, 31) }) : default;
-        playWord.Text = player.Playing ? "Stop" : "Play";
+        pauseWord.Text = player.Paused ? "Resume" : "Pause";
+        pauseWord.Foreground = player.Paused ? Brushes.Black : Brushes.White; pauseKey.Foreground = player.Paused ? Brushes.Black : Look.Grey; pauseKey.Opacity = player.Paused ? 0.55 : 1;
+        pauseFace.Background = player.Paused ? Look.HotBrush : Look.Raised;
+        pause.IsEnabled = player.Playing || player.Paused; pause.Opacity = pause.IsEnabled ? 1 : 0.4;
         buttons.Opacity = loop == null && player.Waiting == null ? 0.35 : 1;
+        bool lined = player.Waiting == null && player.Next != null && player.Status == "";
+        nextLine.IsVisible = lined;
+        if (lined) nextText.Text = NextText(player.Next!);
         status.Text = player.Status;
-        status.IsVisible = player.Waiting == null;
+        status.IsVisible = player.Waiting == null && !lined;
         loadingLine.IsVisible = player.Waiting != null;
         if (player.Waiting != null) { bool ready = player.Loops.ContainsKey(player.Waiting);
             loadingName.Text = (ready ? "Next: " : "Loading ") + Look.FileName(player.Waiting);
             loading.IsVisible = !ready;
             loading.Show(player, player.Waiting); }
+    }
+
+    string NextText(string path)
+    {
+        var parts = new List<string> { Look.FileName(path) };
+        if (player.Loops.GetValueOrDefault(path) is { } l) { parts.Add(Look.Bpm(l.Target) + " BPM"); parts.Add(Look.Clock(l.Seconds * l.Original / l.Target)); } else parts.Add("loading");
+        if (player.Notes.GetValueOrDefault(path, "") is { Length: > 0 } words) parts.Add(words.ReplaceLineEndings(" "));
+        return string.Join(" · ", parts);
     }
 
     // MARK: pieces
@@ -467,6 +506,10 @@ sealed class Row : Border
     readonly Player player;
     readonly Viewbox icon = Look.Icon(Look.Note, 16, Look.Grey), pencil = Look.Icon(Look.Pencil, 13, Look.Grey);
     readonly TextBlock info = Look.Text("", 13, Look.Grey);
+    readonly Border next = new() { Background = Look.HotBrush, CornerRadius = new CornerRadius(8), Padding = new Thickness(6, 1), Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center,
+                                   Child = Look.Text("NEXT", 10, Brushes.Black, FontWeight.ExtraBold) };
+    readonly Viewbox head = Look.Icon(Look.Head, 15, Look.Grey);
+    readonly Press listen;
     readonly TextBox note = new() { PlaceholderText = "Add note", FontSize = 13, FontWeight = FontWeight.Medium, MinHeight = 0, Padding = new Thickness(4, 2),
                                     BorderThickness = new Thickness(0), Background = Brushes.Transparent, AcceptsReturn = false };
 
@@ -476,9 +519,11 @@ sealed class Row : Border
         Padding = new Thickness(10, 6); CornerRadius = new CornerRadius(10); BorderThickness = new Thickness(1);
         var title = Look.Text(Look.FileName(path), 14, Brushes.White, FontWeight.SemiBold);
         title.Margin = new Thickness(4, 0, 8, 0);
-        var grid = new Grid { ColumnDefinitions = new("20,*,Auto"), RowDefinitions = new("22,24"), Children = { icon, title, info, Loading, pencil, note } };
-        Grid.SetColumn(title, 1); Grid.SetColumn(info, 2); Grid.SetColumn(Loading, 2);
-        Grid.SetRow(pencil, 1); Grid.SetRow(note, 1); Grid.SetColumn(note, 1); Grid.SetColumnSpan(note, 2);
+        listen = new Press("Preview " + Look.FileName(path), new Border { Background = Brushes.Transparent, Width = 28, Height = 22, Child = head }, () => player.TogglePreview(path));
+        ToolTip.SetTip(listen, "Listen to this loop in the preview output");
+        var grid = new Grid { ColumnDefinitions = new("20,*,Auto,Auto,Auto"), RowDefinitions = new("22,24"), Children = { icon, title, next, info, Loading, listen, pencil, note } };
+        Grid.SetColumn(title, 1); Grid.SetColumn(next, 2); Grid.SetColumn(info, 3); Grid.SetColumn(Loading, 3); Grid.SetColumn(listen, 4);
+        Grid.SetRow(pencil, 1); Grid.SetRow(note, 1); Grid.SetColumn(note, 1); Grid.SetColumnSpan(note, 4);
         Look.Plain(note);
         Child = grid;
         note.TextChanged += (_, _) => { if ((note.Text ?? "") != player.Notes.GetValueOrDefault(path, "")) player.SetNote(path, note.Text ?? ""); };
@@ -504,6 +549,10 @@ sealed class Row : Border
         if (loop != null) info.Text = $"{loop.Target:0} · {Look.Clock(loop.Seconds * loop.Original / loop.Target)}";
         else if (failed) info.Text = "can't open";
         else Loading.Show(player, Path);
+        next.IsVisible = Player.IsSame(player.Next, Path);
+        bool heard = Player.IsSame(player.Previewing, Path);
+        listen.IsVisible = player.PreviewId != null; listen.IsEnabled = loop != null; listen.Opacity = loop != null ? 1 : 0.3;
+        Look.Set(head, heard ? Look.Stop : Look.Head, heard ? Look.HotBrush : Look.Grey, heard);
         info.Foreground = failed ? Look.Bad : open ? Look.HotBrush : Look.Grey;
     }
 }

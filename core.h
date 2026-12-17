@@ -10,6 +10,8 @@ void lp_load(LPCore *, const float *left, const float *right, long frames);
 void lp_set_tempo(LPCore *, double originalBpm, double targetBpm);
 void lp_play(LPCore *);
 void lp_stop(LPCore *);
+/* Cuts at once, whatever the fade, and keeps its place. Carry on with lp_resume. */
+void lp_pause(LPCore *);
 int lp_is_playing(LPCore *);
 /* Play without fading in. */
 void lp_resume(LPCore *);

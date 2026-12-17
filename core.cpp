@@ -50,6 +50,7 @@ struct LPCore {
     float fade = 1;            // slow, when a fade is asked for
     std::atomic<double> fadeIn{0}, fadeOut{0};
     std::atomic<bool> straightOn{false};
+    std::atomic<bool> holding{false};       // paused: the next play carries on from here
     std::atomic<long> seekTo{-1}, shown{0};
     double heard = 0;          // file position of what is coming out now
     double late = 0;           // frames before a new tempo comes out of the stretcher
@@ -180,7 +181,7 @@ struct LPCore {
         lastClick = pos == 0 ? -1 : 0;
     }
     void block(float *a, float *b, int n) {
-        bool want = wantPlay;
+        bool want = wantPlay, hold = holding;
         if (!active) {
             if (!want || length() == 0) { std::memset(a, 0, 4 * n); std::memset(b, 0, 4 * n); return; }
             long at = seekTo.exchange(-1);
@@ -223,14 +224,19 @@ struct LPCore {
         shown = (long)heard;
         float ramp = 1.0f / (0.008f * sr);
         double in = fadeIn, out = fadeOut;
-        float up = in > 0 ? (float)(1 / (in * sr)) : ramp, down = out > 0 ? (float)(1 / (out * sr)) : 0;
+        float up = in > 0 ? (float)(1 / (in * sr)) : ramp, down = out > 0 && !hold ? (float)(1 / (out * sr)) : 0;
         for (int i = 0; i < n; i++) {
             fade = want ? std::min(1.0f, fade + up) : std::max(0.0f, fade - down);
             gain = want || down > 0 ? std::min(1.0f, gain + ramp) : std::max(0.0f, gain - ramp);
             a[i] *= gain * fade * fade; b[i] *= gain * fade * fade;
         }
         addClick(a, b, n, from, rate, want);
-        if (!want && (gain <= 0 || fade <= 0)) { active = false; shown = 0; }
+        if (!want && (gain <= 0 || fade <= 0)) {
+            active = false;
+            long none = -1, here = (long)heard;
+            if (!hold) shown = 0;
+            else if (seekTo.compare_exchange_strong(none, here)) shown = here;
+        }
     }
 };
 
@@ -261,7 +267,7 @@ static void swapIn(LPCore *c, std::vector<float> &l, std::vector<float> &r, std:
     std::lock_guard<std::mutex> hold(c->lock);
     c->l.swap(l); c->r.swap(r); c->set.swap(set);
     for (int k = 0; k < LP_MAX_STEMS; k++) { c->stemLevel[k] = 1; c->stemGain[k] = 1; }
-    c->wantPlay = false; c->active = false; c->pos = 0;
+    c->wantPlay = false; c->holding = false; c->active = false; c->pos = 0;
     c->seekTo = -1; c->shown = 0;
 }
 
@@ -288,10 +294,11 @@ void lp_set_click(LPCore *c, int perBeat, int perBar) {
 void lp_set_tempo(LPCore *c, double o, double t) {
     if (o > 0 && t > 0) { c->orig = o; c->target = t; }
 }
-void lp_play(LPCore *c) { c->straightOn = false; c->wantPlay = true; }
-void lp_resume(LPCore *c) { c->straightOn = true; c->wantPlay = true; }
+void lp_play(LPCore *c) { c->holding = false; c->straightOn = false; c->wantPlay = true; }
+void lp_resume(LPCore *c) { c->holding = false; c->straightOn = true; c->wantPlay = true; }
 int lp_is_sounding(LPCore *c) { return c->wantPlay || c->active ? 1 : 0; }
-void lp_stop(LPCore *c) { c->wantPlay = false; }
+void lp_stop(LPCore *c) { c->holding = false; c->wantPlay = false; }
+void lp_pause(LPCore *c) { c->holding = true; c->wantPlay = false; }
 int lp_is_playing(LPCore *c) { return c->wantPlay ? 1 : 0; }
 void lp_set_fades(LPCore *c, double in, double out) { c->fadeIn = in; c->fadeOut = out; }
 

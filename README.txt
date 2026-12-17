@@ -1,5 +1,5 @@
 LoopKing
-Version 1.6
+Version 1.7
 Loop an audio file on stage and change its tempo live without changing pitch.
 
 Install
@@ -9,9 +9,15 @@ Install
    (On older macOS: right-click the app and choose Open.)
 
 Keys
-Space play/stop, up/down or +/- 1 BPM (no shift needed), left/right 5 BPM.
+Space play/stop, P pause/resume, up/down or +/- 1 BPM (no shift needed), left/right 5 BPM.
 Click a loop to get it ready at 0:00, then press play. Double-click plays it straight away.
+While a loop plays, a click only lines up the next one. Stop, and the next one is ready.
 With Autoplay on, one click plays it.
+To listen to a loop before it goes live, choose a Preview output under the list, then click
+the headphones on that loop. Choose "Same as output" and the audience hears it too.
+If the preview output is unplugged, Preview turns off.
+Stop goes back to the start. Pause holds your place: play carries on from there.
+Click a paused loop to take it back to 0:00.
 Click the big tempo to type one (40 to 240), then press Return. Esc cancels.
 Tap T, or the Tap button, on the beat to set the tempo.
 

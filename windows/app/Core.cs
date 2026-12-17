@@ -2,10 +2,11 @@ using System.Runtime.InteropServices;
 namespace LoopKing;
 
 /// The same audio core as the Mac app (core.h).
-public sealed unsafe class Core
+public sealed unsafe class Core : IDisposable
 {
     const string Lib = "loopcore";
     [DllImport(Lib)] static extern IntPtr lp_create(int sampleRate);
+    [DllImport(Lib)] static extern void lp_destroy(IntPtr c);
     [DllImport(Lib)] static extern void lp_load(IntPtr c, float* left, float* right, CLong frames);
     [DllImport(Lib)] static extern void lp_set_tempo(IntPtr c, double original, double target);
     [DllImport(Lib)] static extern void lp_load_stems(IntPtr c, IntPtr stems);
@@ -16,6 +17,7 @@ public sealed unsafe class Core
     [DllImport(Lib)] static extern int lp_is_sounding(IntPtr c);
     [DllImport(Lib)] static extern void lp_play(IntPtr c);
     [DllImport(Lib)] static extern void lp_stop(IntPtr c);
+    [DllImport(Lib)] static extern void lp_pause(IntPtr c);
     [DllImport(Lib)] static extern void lp_seek(IntPtr c, CLong frame);
     [DllImport(Lib)] static extern CLong lp_position(IntPtr c);
     [DllImport(Lib)] static extern void lp_render(IntPtr c, float* left, float* right, int frames);
@@ -23,6 +25,10 @@ public sealed unsafe class Core
 
     public const int SampleRate = 48000;
     readonly IntPtr core = lp_create(SampleRate);
+
+    bool gone;
+    /// Only once nothing plays it any more.
+    public void Dispose() { if (!gone) { gone = true; lp_destroy(core); } }
 
     public void Load(float[] l, float[] r) { fixed (float* a = l, b = r) lp_load(core, a, b, new CLong(l.Length)); }
     public void Load(Stems s) { lp_load_stems(core, s.Raw); GC.KeepAlive(s); }
@@ -36,6 +42,8 @@ public sealed unsafe class Core
     public void SetTempo(double original, double target) => lp_set_tempo(core, original, target);
     public void Play() => lp_play(core);
     public void Stop() => lp_stop(core);
+    /// Cuts at once and keeps its place. Resume carries on from there.
+    public void Pause() => lp_pause(core);
     public void Seek(int frame) => lp_seek(core, new CLong(frame));
     public long Position => lp_position(core).Value;
     public void Render(float[] l, float[] r, int frames) { fixed (float* a = l, b = r) lp_render(core, a, b, frames); }

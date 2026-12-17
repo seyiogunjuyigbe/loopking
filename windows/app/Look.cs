@@ -31,6 +31,7 @@ static class Look
     public const string Plus = "M 12,4 V 20 M 4,12 H 20";
     public const string Back = "M 5,5 V 10 H 10 M 5.5,10 A 7.5,7.5 0 1 1 5,14";
     public const string Wave = "M 3,10 V 14 M 7.5,6 V 18 M 12,2 V 22 M 16.5,7 V 17 M 21,10 V 14";
+    public const string Head = "M 3,18 V 12 A 9,9 0 0 1 21,12 V 18 M 21,15 H 17 V 21 H 21 Z M 3,15 H 7 V 21 H 3 Z";
     public const string Play = "M 8,4 L 20,12 L 8,20 Z", Stop = "M 5,5 H 19 V 19 H 5 Z";
 
     public static Viewbox Icon(string data, double size, IBrush color, bool solid = false) => new()

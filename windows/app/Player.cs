@@ -20,8 +20,10 @@ public sealed class Player
     public readonly Dictionary<string, Loop> Loops = new(Same);
     public readonly Dictionary<string, string> Failed = new(Same);
     public string? Selected, Waiting, Reading;      // Waiting: picked while still loading, opens when ready
+    public string? Next;                            // clicked while another loop plays: opens when that one stops
     public double Fraction;
     public bool Playing;
+    public bool Paused;                             // holding its place: play carries on from there
     public string Status = "";
     public List<Device> Devices = [];
     public string? DeviceId { get; private set; }   // null = system default
@@ -82,17 +84,61 @@ public sealed class Player
         refreshing = false;
         ReadDevices();
         if (DeviceId != null && Devices.All(d => d.Id != DeviceId)) DeviceId = null;    // unplugged
-        RestartOutput();
+        if (PreviewId is { Length: > 0 } p && Devices.All(d => d.Id != p)) ChoosePreview(null);
+        if (output.IsOn(DeviceId)) Tell();      // plugging in headphones must not interrupt the loop
+        else RestartOutput();
     }
 
     /// The core keeps its place in the loop.
     void RestartOutput()
     {
+        if (PreviewId == "") StopPreview();
         try { output.Start(DeviceId, core); Status = ""; }
         catch (Exception e) { Status = "Audio output failed: " + e.Message; }
         Tell();
     }
     public void ChooseDevice(string? id) { if (id != DeviceId) { DeviceId = id; RestartOutput(); } }
+
+    // MARK: preview. One loop on an output of its own, for a listen before it goes live.
+
+    public string? PreviewId { get; private set; }  // null = off, "" = same as the output
+    public string? Previewing { get; private set; }
+    (Core Core, IDisposable Sound)? preview;
+
+    public void ChoosePreview(string? id) { if (id != PreviewId) { StopPreview(); PreviewId = id; Tell(); } }
+    public void TogglePreview(string path)
+    {
+        bool stopping = IsSame(Previewing, path);
+        StopPreview();
+        if (!stopping && PreviewId != null && Loops.TryGetValue(path, out var loop))
+        {
+            var c = new Core();
+            try
+            {
+                if (loop.Stems != null) c.Load(loop.Stems); else c.Load(loop.Left, loop.Right);
+                c.SetTempo(loop.Original, loop.Target);
+                c.Play();
+                // this output or none: a preview must never turn up in the PA by itself
+                var sound = output.Preview(PreviewId == "" ? DeviceId : PreviewId, c, () => Dispatcher.UIThread.Post(() => { if (preview?.Core == c) { StopPreview(); Tell(); } }));
+                preview = (c, sound);
+                Previewing = path;
+                Status = "";
+            }
+            catch (Exception e) { c.Dispose(); Status = "Preview failed: " + e.Message; }
+        }
+        Tell();
+    }
+    /// Ends without a click, then lets go of the audio.
+    async void StopPreview()
+    {
+        if (preview is not { } old) return;
+        preview = null; Previewing = null;
+        old.Core.Pause();
+        await Task.Delay(150);
+        try { old.Sound.Dispose(); } catch { }      // it may already be unplugged
+        old.Core.Dispose();
+    }
+    public double PreviewPosition => preview is { } p ? (double)p.Core.Position / Core.SampleRate : 0;
 
     // MARK: list
 
@@ -112,6 +158,8 @@ public sealed class Player
         Paths.RemoveAll(p => IsSame(p, path));
         Notes.Remove(path); setups.Remove(path); meters.Remove(path); stale.Remove(path);
         if (IsSame(Waiting, path)) Waiting = null;
+        if (IsSame(Next, path)) Next = null;
+        if (IsSame(Previewing, path)) StopPreview();
         Release();
         Tell();
     }
@@ -145,7 +193,7 @@ public sealed class Player
             text = File.ReadAllText(file);
         }
         catch { Status = "That is not a saved list"; Tell(); return; }
-        Paths.Clear(); Notes.Clear(); setups.Clear(); meters.Clear(); stale.Clear(); Waiting = null; Status = "";
+        Paths.Clear(); Notes.Clear(); setups.Clear(); meters.Clear(); stale.Clear(); Waiting = Next = null; Status = ""; StopPreview();
         var entries = text.Split('\n').Select(x => x.TrimEnd('\r').Split('\t', 2)).Where(e => e[0] != "").ToList();
         foreach (var e in entries) if (e.Length == 2) Notes[e[0]] = e[1];
         if (entries.Any(e => Directory.Exists(e[0]))) multitrack = true;
@@ -166,7 +214,7 @@ public sealed class Player
         Release();
         if (Reading != null) return;
         bool Unread(string p) => (!Loops.ContainsKey(p) && !Failed.ContainsKey(p)) || stale.Contains(p);
-        while ((Waiting != null && Unread(Waiting) ? Waiting : Selected != null && stale.Contains(Selected) ? Selected : Paths.FirstOrDefault(Unread)) is { } path)
+        while ((Waiting != null && Unread(Waiting) ? Waiting : Selected != null && stale.Contains(Selected) ? Selected : Next != null && Unread(Next) ? Next : Paths.FirstOrDefault(Unread)) is { } path)
         {
             Reading = path; Fraction = 0;
             Tell();
@@ -188,7 +236,8 @@ public sealed class Player
                 if (loop != null) { if (old != null) Replace(old, loop, path); else Loops[path] = loop; }
                 else if (old != null) { stale.Remove(path); Status = "Could not read it again: " + error; }
                 else Failed[path] = error!;
-                if (IsSame(Waiting, path)) Open(path, playWhenReady);
+                if (IsSame(Waiting, path)) Go(path, playWhenReady);
+                if (IsSame(Next, path) && Failed.ContainsKey(path)) Next = null;
             }
             Release();
             Tell();
@@ -225,11 +274,20 @@ public sealed class Player
     /// A click on a loop also starts it.
     public bool Autoplay { get => autoplay; set { autoplay = value; Tell(); } }
 
-    /// Click gets a loop ready at 0:00, double-click (or Autoplay) also plays it. If the file is still loading
-    /// this happens when it is ready, and whatever is playing carries on until then.
+    /// Click gets a loop ready at 0:00, double-click (or Autoplay) also plays it.
+    /// While another loop plays, a click only lines it up: the music carries on.
     public void Open(string path, bool play)
     {
-        Waiting = null;
+        if (play || !Playing || IsSame(path, Selected) || IsSame(path, Waiting)) { Go(path, play || (IsSame(path, Waiting) && playWhenReady)); return; }
+        if (Failed.TryGetValue(path, out var reason)) Status = "Cannot open this file: " + reason;
+        else { Status = ""; Next = path; }
+        Tell();
+    }
+
+    /// If the file is still loading this happens when it is ready, and whatever is playing carries on until then.
+    void Go(string path, bool play)
+    {
+        Waiting = Next = null;
         if (!Loops.TryGetValue(path, out var loop))
         {
             if (Failed.TryGetValue(path, out var reason)) Status = "Cannot open this file: " + reason;
@@ -240,6 +298,7 @@ public sealed class Player
         if (IsSame(path, Selected))
         {
             if (switchBy != null) { switchBy = null; if (Playing) core.Resume(); }      // changed your mind: stay
+            if (Paused) { Paused = false; Seek(0); }
         }
         else if (switchBy != null || (fadeOut && Selected != null && core.Sounding))
         {
@@ -275,6 +334,8 @@ public sealed class Player
         // every load starts fresh: detected tempo, normal speed, from the top, all stems on
         foreach (var l in Loops.Values) { l.Original = l.Target = l.Detected; l.Mix = l.Mix.Select(_ => new Mix()).ToArray(); }
         Status = "";
+        Paused = false;
+        if (IsSame(Previewing, path)) StopPreview();        // it is live now
         Selected = path;
         Release();
         Load(loop);
@@ -284,9 +345,24 @@ public sealed class Player
     public void Toggle()
     {
         if (Current == null) { if (Waiting != null) playWhenReady = true; return; }
+        var after = Playing ? Next : null;
+        Next = null;
+        if (after != null && Loops.ContainsKey(after)) { Go(after, false); return; }
         Playing = !Playing;
         playWhenReady = Playing;            // also for a loop still loading or waiting for a fade
-        if (switchBy == null) { if (Playing) core.Play(); else core.Stop(); }
+        if (switchBy == null) { if (!Playing) core.Stop(); else if (Paused) core.Resume(); else core.Play(); }
+        Paused = false;
+        if (after != null) Waiting = after;     // still loading
+        Tell();
+    }
+
+    /// Holds the place in the loop. Again, or play, carries on from there.
+    public void Pause()
+    {
+        if (!Playing || switchBy != null) { if (Paused) Toggle(); return; }
+        Playing = playWhenReady = false;
+        Paused = true;
+        core.Pause();
         Tell();
     }
     public void Seek(double seconds) => core.Seek((int)(seconds * Core.SampleRate));
@@ -387,6 +463,7 @@ public sealed class Player
             case Key.Up or Key.OemPlus or Key.Add: Step(1); break;
             case Key.Down or Key.OemMinus or Key.Subtract: Step(-1); break;
             case Key.T: TapNow(); break;
+            case Key.P: Pause(); break;
             case Key.Right: Step(5); break;
             case Key.Left: Step(-5); break;
             default: return false;
