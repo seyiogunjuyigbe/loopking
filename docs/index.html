@@ -35,7 +35,8 @@
     <h1>LoopKing</h1>
     <p class="lead">Loop your backing tracks on stage and change the tempo while they play. The pitch stays put.</p>
     <a class="button" id="download" href="#"><svg viewBox="0 0 24 24" width="18" height="18" style="vertical-align:-3px;margin-right:8px" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>Download for Mac</a>
-    <p class="small">Free and open source. macOS 12 or later, Apple silicon and Intel.</p>
+    <a class="button" id="windows" href="#"><svg viewBox="0 0 24 24" width="18" height="18" style="vertical-align:-3px;margin-right:8px" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>Download for Windows (beta)</a>
+    <p class="small">Free and open source. macOS 12 or later, Apple silicon and Intel. Windows 10 or 11, 64-bit.</p>
   </header>
 
   <video controls playsinline preload="none" poster="intro.jpg" src="intro.mp4" aria-label="LoopKing in under a minute"></video>
@@ -45,7 +46,7 @@
     <div class="card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg><b>Tempo on a button</b>Step 1 or 5 BPM at a time. Or click the number and type one. It glides to the new speed.</div>
     <div class="card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h3l3-8 4 16 3-8h5"/></svg><b>Reads the tempo</b>Shows a rough BPM for each loop, worked out from the audio.</div>
     <div class="card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg><b>Your set on one side</b>Drag files in, reorder them, add notes and save the list.</div>
-    <div class="card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4zM17 8a6 6 0 0 1 0 8"/></svg><b>Choose the output</b>Send audio to any output device on your Mac.</div>
+    <div class="card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4zM17 8a6 6 0 0 1 0 8"/></svg><b>Choose the output</b>Send audio to any output device on your computer.</div>
     <div class="card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg><b>Stems, if you have them</b>Add a folder of stems and it plays as one loop. Mute, solo or turn down any of them.</div>
     <div class="card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h8l4 18H4zM12 15l6-9"/></svg><b>Tap, click and fade</b>Tap the tempo in, play a metronome along, fade in and out.</div>
   </div>
@@ -53,11 +54,17 @@
   <h2>Keys (most page-turner pedals send arrows)</h2>
   <p><kbd>Space</kbd> play or stop &nbsp; <kbd>↑</kbd> <kbd>↓</kbd> or <kbd>+</kbd> <kbd>-</kbd> 1 BPM &nbsp; <kbd>←</kbd> <kbd>→</kbd> 5 BPM &nbsp; <kbd>T</kbd> tap the tempo</p>
 
-  <h2>Install</h2>
+  <h2>Install on a Mac</h2>
   <ol>
     <li>Unzip the download and drag <b>LoopKing</b> into Applications.</li>
     <li>Open it. macOS blocks it the first time because it is not notarised by Apple.</li>
     <li>Go to <b>System Settings → Privacy &amp; Security</b>, scroll down and click <b>Open Anyway</b>. On older macOS, right-click the app and choose <b>Open</b>.</li>
+  </ol>
+
+  <h2>Install on Windows</h2>
+  <ol>
+    <li>Open the download. There is nothing to unzip or install.</li>
+    <li>If Windows says it protected your PC, click <b>More info</b>, then <b>Run anyway</b>. It does that because the app is not signed.</li>
   </ol>
 
   <footer class="small">
@@ -71,6 +78,7 @@
   if (location.hostname.endsWith('.github.io') && repo) {
     var base = 'https://github.com/' + user + '/' + repo;
     document.getElementById('download').href = base + '/releases/latest/download/LoopKing-app.zip';
+    document.getElementById('windows').href = base + '/releases/latest/download/LoopKing-windows.exe';
     document.getElementById('source').href = base;
     document.getElementById('older').href = base + '/releases';
   }
