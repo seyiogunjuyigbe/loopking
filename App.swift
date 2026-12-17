@@ -126,6 +126,7 @@ final class Player: ObservableObject {
     let loading = Loading()
     @Published var waiting: String?                 // picked while still loading: opens when ready
     private var playWhenReady = false
+    @Published var autoplay = false                 // a click on a loop also starts it
     private var switchBy: Date?                     // set while the old loop fades out before the next one
     @Published var playing = false
     @Published var devices: [OutputDevice] = []
@@ -458,8 +459,8 @@ final class Player: ObservableObject {
                     detected: bpm, peaks: peaks, original: bpm, target: bpm)
     }
 
-    /// Click opens, double-click also plays. If the file is still loading this happens when it is ready,
-    /// and whatever is playing carries on until then.
+    /// Click gets a loop ready at 0:00, double-click (or Autoplay) also plays it. If the file is still loading
+    /// this happens when it is ready, and whatever is playing carries on until then.
     func open(_ path: String, play: Bool) {
         NSApp.keyWindow?.makeFirstResponder(nil)    // hand the keys back to playback
         // the list may send the same pick twice; that must not undo a double-click
@@ -477,9 +478,13 @@ final class Player: ObservableObject {
         } else if switchBy != nil || (fadeOut && selected != nil && lp_is_sounding(core) != 0) {
             waiting = path
             playWhenReady = play
+            if !play { playing = false }
             if switchBy == nil { switchBy = Date().addingTimeInterval(fadeSeconds + 1); lp_stop(core) }
             return
-        } else { select(path) }
+        } else {
+            if !play { playing = false }
+            select(path)
+        }
         if play && !playing { toggle() }
     }
 
@@ -521,7 +526,7 @@ final class Player: ObservableObject {
             return
         }
         playing.toggle()
-        if !playing { playWhenReady = false }      // stop means stop, also for a loop still loading
+        playWhenReady = playing      // also for a loop still loading or waiting for a fade
         if switchBy == nil { if playing { lp_play(core) } else { lp_stop(core) } }
     }
 
@@ -677,11 +682,18 @@ struct ContentView: View {
     @ObservedObject var player: Player
     @State private var importing = false
     @State private var dropping = false
+    @State private var sideWidth: CGFloat = 320
+    @State private var dragFrom: CGFloat?
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar.frame(width: 320).background(Color.side.ignoresSafeArea())
-            controls.background(backdrop.ignoresSafeArea())
+        GeometryReader { area in
+            // the player side never gets narrower than its buttons
+            let widest = min(area.size.width / 2, area.size.width - 560), side = min(max(240, sideWidth), widest)
+            HStack(spacing: 0) {
+                sidebar.frame(width: side).background(Color.side.ignoresSafeArea())
+                controls.frame(maxWidth: .infinity, maxHeight: .infinity).background(backdrop.ignoresSafeArea())
+            }
+            .overlay(divider(side, widest).offset(x: side - 4), alignment: .leading)
         }
         .frame(minWidth: 880, minHeight: player.multitrack ? 780 : 680)
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.hot, lineWidth: 3)
@@ -700,6 +712,19 @@ struct ContentView: View {
             guard case .success(let urls) = result else { return }
             player.add(urls)
         }
+    }
+
+    /// The edge of the list. Drag it to make the list wider or narrower.
+    func divider(_ side: CGFloat, _ widest: CGFloat) -> some View {
+        Color.clear.frame(width: 8).contentShape(Rectangle())
+            .onHover { if $0 { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged {
+                    if dragFrom == nil { dragFrom = side }
+                    sideWidth = min(max(240, dragFrom! + $0.translation.width), widest)
+                }
+                .onEnded { _ in dragFrom = nil })
+            .accessibilityHidden(true)
     }
 
     /// Glows while playing, so the state reads at a glance.
@@ -741,7 +766,7 @@ struct ContentView: View {
 
     var list: some View {
         List(selection: Binding<String?>(get: { player.waiting ?? player.selected },
-                                         set: { if let p = $0 { player.open(p, play: false) } })) {
+                                         set: { if let p = $0, !clickedNote { player.open(p, play: player.autoplay) } })) {
             ForEach(player.paths, id: \.self) { path in
                 row(path).tag(path).background(PlainSelection()).listRowBackground(rowBack(path)).noSeparator()
             }
@@ -749,6 +774,14 @@ struct ContentView: View {
         }
         .listStyle(.plain)
         .padding(.horizontal, -10)
+    }
+
+    /// Writing a note on another loop must not touch the one that is playing.
+    var clickedNote: Bool {
+        guard let e = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(e.type) else { return false }
+        var view = e.window?.contentView?.hitTest(e.locationInWindow)
+        while let v = view { if v is NSTextField || v is NSTextView { return true }; view = v.superview }
+        return false
     }
 
     func small(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
@@ -789,6 +822,8 @@ struct ContentView: View {
             }
             .contentShape(Rectangle())
             .simultaneousGesture(TapGesture(count: 2).onEnded { player.open(path, play: true) })
+            // the list says nothing when the row it has selected is clicked again
+            .simultaneousGesture(TapGesture().onEnded { if player.autoplay || path != (player.waiting ?? player.selected) { player.open(path, play: player.autoplay) } })
             HStack {
                 Image(systemName: "square.and.pencil").font(.system(size: 11))
                     .foregroundColor(noted ? .hot : .secondary).frame(width: 18)
@@ -891,6 +926,7 @@ struct ContentView: View {
                 Picker("Time signature", selection: $player.meter) {
                     ForEach(Meter.all, id: \.self) { Text($0.name).tag($0) }
                 }.labelsHidden().frame(width: 70).focusable(false).disabled(loop == nil).help("Time signature")
+                pill("Autoplay", $player.autoplay).help("Clicking a loop starts it. Off: it waits for play")
                 pill("Fade in", $player.fadeIn).help("Fade in over \(Int(fadeSeconds)) seconds")
                 pill("Fade out", $player.fadeOut).help("Fade out over \(Int(fadeSeconds)) seconds")
             }

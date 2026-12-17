@@ -34,7 +34,7 @@ public sealed class Player
     readonly HashSet<string> stale = new(Same);                 // to be read again with a new setup
     DateTime? switchBy;                                         // set while the old loop fades out before the next one
     List<double> taps = [];
-    bool multitrack, tracks, fadeIn, fadeOut, metronome;
+    bool multitrack, tracks, fadeIn, fadeOut, metronome, autoplay;
 
     public bool Multitrack { get => multitrack; set { multitrack = value; Tell(); } }
     public bool Tracks { get => tracks; set { tracks = value; Tell(); } }       // rows with waveforms instead of buttons
@@ -222,8 +222,11 @@ public sealed class Player
 
     // MARK: playing
 
-    /// Click opens, double-click also plays. If the file is still loading this happens when it is ready,
-    /// and whatever is playing carries on until then.
+    /// A click on a loop also starts it.
+    public bool Autoplay { get => autoplay; set { autoplay = value; Tell(); } }
+
+    /// Click gets a loop ready at 0:00, double-click (or Autoplay) also plays it. If the file is still loading
+    /// this happens when it is ready, and whatever is playing carries on until then.
     public void Open(string path, bool play)
     {
         Waiting = null;
@@ -241,11 +244,12 @@ public sealed class Player
         else if (switchBy != null || (fadeOut && Selected != null && core.Sounding))
         {
             Waiting = path; playWhenReady = play;
+            if (!play) Playing = false;
             if (switchBy == null) { switchBy = DateTime.UtcNow.AddSeconds(FadeSeconds + 1); core.Stop(); }
             Tell();
             return;
         }
-        else Select(path, loop);
+        else { if (!play) Playing = false; Select(path, loop); }
         if (play && !Playing) Toggle();
         Tell();
     }
@@ -281,7 +285,7 @@ public sealed class Player
     {
         if (Current == null) { if (Waiting != null) playWhenReady = true; return; }
         Playing = !Playing;
-        if (!Playing) playWhenReady = false;            // stop means stop, also for a loop still loading
+        playWhenReady = Playing;            // also for a loop still loading or waiting for a fade
         if (switchBy == null) { if (Playing) core.Play(); else core.Stop(); }
         Tell();
     }

@@ -101,7 +101,15 @@ Button("Reset speed"); Check("reset speed", Math.Abs(Bpm() - player.Current!.Ori
 Button("Play or stop"); Check("stop button", !player.Playing);
 Button("Play or stop"); Check("play button", player.Playing);
 
-Click(At(RowOf(a), 60, 12)); Check("click switches, keeps playing, at original speed", player.Selected == a && player.Playing && Bpm() == player.Current!.Detected);
+Click(At(RowOf(a), 60, 12)); Check("a click gets the loop ready and waits", player.Selected == a && !player.Playing && player.Position == 0, player.Position);
+Run(300); Check("and nothing sounds", !player.Sounding && player.Position == 0); Key(PhysicalKey.Space); Check("space starts it", player.Playing);
+Button("Fade out"); Run(300); Click(At(RowOf(b), 60, 12)); Check("with a fade it stops first", player.Waiting == b && !player.Playing && player.Sounding);
+Check("then waits, ready", Until(() => player.Selected == b, 6) && !player.Playing && player.Position == 0 && player.Waiting == null);
+Key(PhysicalKey.Space); Run(300); Click(At(RowOf(a), 60, 12)); Key(PhysicalKey.Space); Check("play pressed during the fade", Until(() => player.Selected == a, 6) && player.Playing);
+Run(100); Click(At(RowOf(b), 60, 12), 2); Check("double-click plays after the fade", Until(() => player.Selected == b, 6) && player.Playing);
+Button("Fade out"); Click(At(RowOf(a), 60, 12), 2); Check("double-click plays at once", player.Selected == a && player.Playing);
+Click(At(RowOf(b), 60, 12)); Check("still off", !player.Playing); Button("Autoplay"); Click(At(RowOf(b), 60, 12)); Check("autoplay starts the open loop", player.Autoplay && player.Playing && player.Selected == b);
+Click(At(RowOf(a), 60, 12)); Check("autoplay: click switches, keeps playing, at original speed", player.Selected == a && player.Playing && Bpm() == player.Current!.Detected);
 sound.Level = 0; Run(800); Check("sound comes out", sound.Level > 0.2, sound.Level);
 
 var bar = w.GetVisualDescendants().OfType<Control>().First(c => c.GetType().Name == "SeekBar");
@@ -220,6 +228,15 @@ var last = Named("Fade out"); Check("everything fits a low window", At(last, 0, 
 var list2 = Path.Combine(dir, "stems.looplist"); player.SaveList(list2); player.Multitrack = false; player.OpenList(list2);
 Check("a list with folders turns Multitrack on", player.Multitrack && player.Paths.Count == 5);
 
+
+// the edge of the list
+var edge = w.GetVisualDescendants().OfType<GridSplitter>().Single(); var halves = (Grid)edge.Parent!; double Side() => halves.ColumnDefinitions[0].ActualWidth;
+void Drag(double by) { var p = At(edge, 4, 300); w.MouseDown(p, MouseButton.Left); for (int i = 1; i <= 10; i++) { w.MouseMove(p + new Point(by * i / 10, 0)); Run(10); } w.MouseUp(p + new Point(by, 0), MouseButton.Left); Run(50); }
+w.Width = 1200; Run(100); Check("the list starts at 320", Side() == 320, Side());
+Drag(130); Check("drag the edge to widen the list", Math.Abs(Side() - 450) < 3, Side());
+Drag(600); Check("it stops at half the window", Math.Abs(Side() - 600) < 3, Side()); Shot("14-wide-list");
+w.Width = 880; Run(100); Check("a smaller window leaves room for the player", w.Bounds.Width - Side() >= 559, Side()); Shot("15-narrow-window");
+Drag(-400); Check("the list never gets too narrow", Side() == 240, Side());
 w.Close();
 Console.WriteLine(failures == 0 ? "ALL OK" : $"{failures} FAILED");
 return failures == 0 ? 0 : 1;

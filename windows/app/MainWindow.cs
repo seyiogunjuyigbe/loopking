@@ -133,6 +133,7 @@ public sealed class MainWindow : Window
         ToolTip.SetTip(meter, "Time signature");
         var extras = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, HorizontalAlignment = HorizontalAlignment.Center, Children = {
             Pill("Metronome", "Click along with the loop, in the same output", () => player.Metronome, v => player.Metronome = v), meter,
+            Pill("Autoplay", "Clicking a loop starts it. Off: it waits for play", () => player.Autoplay, v => player.Autoplay = v),
             Pill("Fade in", $"Fade in over {Player.FadeSeconds} seconds", () => player.FadeIn, v => player.FadeIn = v),
             Pill("Fade out", $"Fade out over {Player.FadeSeconds} seconds", () => player.FadeOut, v => player.FadeOut = v) } };
         middle = new Column(stems) { Children = { name, noteBox, tempoRow, tempoLine, seek, stems, seekArea, stemNote } };
@@ -149,7 +150,14 @@ public sealed class MainWindow : Window
         var right = new Panel { Children = { glow, main } };
         Grid.SetColumn(right, 1);
         dropFrame = new Border { BorderBrush = Look.HotBrush, BorderThickness = new Thickness(3), IsVisible = false, IsHitTestVisible = false };
-        Content = new Panel { Background = Brushes.Transparent, Children = { new Grid { ColumnDefinitions = new("320,*"), Children = { left, right } }, dropFrame } };
+        // The edge of the list can be dragged. The player side never gets narrower than its buttons.
+        var edge = new GridSplitter { Width = 8, MinWidth = 0, Margin = new Thickness(-4, 0, 0, 0), Background = Brushes.Transparent, Focusable = false, HorizontalAlignment = HorizontalAlignment.Left,
+                                      ResizeDirection = GridResizeDirection.Columns, ResizeBehavior = GridResizeBehavior.PreviousAndCurrent };
+        Grid.SetColumn(edge, 1);
+        var halves = new Grid { ColumnDefinitions = new("320,*"), Children = { left, right, edge } };
+        halves.ColumnDefinitions[0].MinWidth = 240;
+        halves.SizeChanged += (_, e) => halves.ColumnDefinitions[0].MaxWidth = Math.Max(240, Math.Min(e.NewSize.Width / 2, e.NewSize.Width - 560));
+        Content = new Panel { Background = Brushes.Transparent, Children = { halves, dropFrame } };
 
         // MARK: input
         AddHandler(KeyDownEvent, OnKey, RoutingStrategies.Tunnel);
@@ -238,7 +246,7 @@ public sealed class MainWindow : Window
         if (f?.TryGetLocalPath() is { } path) player.SaveList(path);
     }
 
-    // MARK: list. Click opens, double-click plays, dragging reorders.
+    // MARK: list. Click opens (and plays with Autoplay on), double-click plays, dragging reorders.
 
     string? pressed;
     Point pressedAt;
@@ -268,7 +276,7 @@ public sealed class MainWindow : Window
         var path = pressed; bool moved = moving;
         EndDrag();
         e.Pointer.Capture(null);
-        if (path != null && !moved) player.Open(path, false);
+        if (path != null && !moved) player.Open(path, player.Autoplay);
     }
     void EndDrag()
     {

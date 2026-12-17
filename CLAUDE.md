@@ -18,6 +18,7 @@ GPL v2 or later. Built with `bash build.sh` (swiftc + clang, universal arm64/x86
 - Tempo moves in 1 and 5 BPM steps: arrow keys (page-turner pedals) and buttons. Space plays/stops.
 - Simple/Multitrack switch, always launches in Simple. A folder is one loop made of stems. Every load starts with all stems on, full level, no solo. Switching mode never interrupts playback.
 - Multitrack has two views, buttons and tracks (mute, solo, volume). Solo beats mute. Sync tempo is per folder. No separate outputs.
+- Clicking a loop gets it ready at 0:00 and stops what is playing. Double-click plays. Autoplay (off at launch) makes a click play.
 - Fade in/out (3 s) are off at launch and also apply when switching loops. The metronome shares the loop's output.
 - Tempo corrections and time signatures last until quit; they are not saved in lists.
 - Keep it simple: a small, effective tool, not a DAW.
