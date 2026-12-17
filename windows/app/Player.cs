@@ -1,7 +1,15 @@
+using System.Diagnostics;
 using System.Text;
 using Avalonia.Input;
 using Avalonia.Threading;
 namespace LoopKing;
+
+/// A time signature. In 6/8 and 12/8 the tempo counts dotted quarters, so three clicks make a beat.
+public sealed record Meter(string Name, int PerBeat, int PerBar)
+{
+    public static readonly Meter Common = new("4/4", 1, 4);
+    public static readonly Meter[] All = [new("2/4", 1, 2), new("3/4", 1, 3), Common, new("5/4", 1, 5), new("6/8", 3, 6), new("7/8", 2, 7), new("12/8", 3, 12)];
+}
 
 /// Mirrors Player in App.swift. Everything here runs on the UI thread except decoding.
 public sealed class Player
@@ -19,6 +27,30 @@ public sealed class Player
     public string? DeviceId { get; private set; }   // null = system default
     public event Action? Changed;                   // anything but loading progress
     public event Action? Progress;
+
+    public const double FadeSeconds = 3;
+    readonly Dictionary<string, Setup> setups = new(Same);      // by path, forgotten on quit
+    readonly Dictionary<string, Meter> meters = new(Same);
+    readonly HashSet<string> stale = new(Same);                 // to be read again with a new setup
+    DateTime? switchBy;                                         // set while the old loop fades out before the next one
+    List<double> taps = [];
+    bool multitrack, tracks, fadeIn, fadeOut, metronome;
+
+    public bool Multitrack { get => multitrack; set { multitrack = value; Tell(); } }
+    public bool Tracks { get => tracks; set { tracks = value; Tell(); } }       // rows with waveforms instead of buttons
+    public bool FadeIn { get => fadeIn; set { fadeIn = value; SetFades(); } }
+    public bool FadeOut { get => fadeOut; set { fadeOut = value; SetFades(); } }
+    void SetFades() { core.SetFades(fadeIn ? FadeSeconds : 0, fadeOut ? FadeSeconds : 0); Tell(); }
+    public bool Metronome { get => metronome; set { metronome = value; SendClick(); Tell(); } }
+    public Meter Meter
+    {
+        get => Selected != null ? meters.GetValueOrDefault(Selected, Meter.Common) : Meter.Common;
+        set { if (Selected != null) { meters[Selected] = value; SendClick(); Tell(); } }
+    }
+    void SendClick() => core.SetClick(Meter.PerBeat, metronome ? Meter.PerBar : 0);
+    public double? Dragging;                        // seconds, while the waveform is being dragged
+    public bool Sounding => core.Sounding;
+    public bool IsStale(string path) => stale.Contains(path);
 
     readonly Core core = new();
     readonly IOutput output;
@@ -66,9 +98,9 @@ public sealed class Player
 
     public void Add(IEnumerable<string> files)
     {
-        foreach (var f in files)
+        foreach (var f in files.Select(Path.TrimEndingDirectorySeparator))
         {
-            if (Directory.Exists(f)) continue;
+            if (!multitrack && Directory.Exists(f)) { Status = "Switch to Multitrack to add a folder of stems"; continue; }
             if (!Paths.Contains(f, Same)) Paths.Add(f);
             Failed.Remove(f);
         }
@@ -78,7 +110,7 @@ public sealed class Player
     public void Remove(string path)
     {
         Paths.RemoveAll(p => IsSame(p, path));
-        Notes.Remove(path);
+        Notes.Remove(path); setups.Remove(path); meters.Remove(path); stale.Remove(path);
         if (IsSame(Waiting, path)) Waiting = null;
         Release();
         Tell();
@@ -113,9 +145,10 @@ public sealed class Player
             text = File.ReadAllText(file);
         }
         catch { Status = "That is not a saved list"; Tell(); return; }
-        Paths.Clear(); Notes.Clear(); Waiting = null; Status = "";
+        Paths.Clear(); Notes.Clear(); setups.Clear(); meters.Clear(); stale.Clear(); Waiting = null; Status = "";
         var entries = text.Split('\n').Select(x => x.TrimEnd('\r').Split('\t', 2)).Where(e => e[0] != "").ToList();
         foreach (var e in entries) if (e.Length == 2) Notes[e[0]] = e[1];
+        if (entries.Any(e => Directory.Exists(e[0]))) multitrack = true;
         Add(entries.Select(e => e[0]));
     }
 
@@ -132,15 +165,16 @@ public sealed class Player
     {
         Release();
         if (Reading != null) return;
-        bool Unread(string p) => !Loops.ContainsKey(p) && !Failed.ContainsKey(p);
-        while ((Waiting != null && Unread(Waiting) ? Waiting : Paths.FirstOrDefault(Unread)) is { } path)
+        bool Unread(string p) => (!Loops.ContainsKey(p) && !Failed.ContainsKey(p)) || stale.Contains(p);
+        while ((Waiting != null && Unread(Waiting) ? Waiting : Selected != null && stale.Contains(Selected) ? Selected : Paths.FirstOrDefault(Unread)) is { } path)
         {
             Reading = path; Fraction = 0;
             Tell();
             Loop? loop = null; string? error = null;
+            var setup = setups.GetValueOrDefault(path)?.Copy() ?? new();
             try
             {
-                loop = await Task.Run(() => Decoder.Decode(path, f => Dispatcher.UIThread.Post(() =>
+                loop = await Task.Run(() => Decoder.Decode(path, setup, f => Dispatcher.UIThread.Post(() =>
                 {
                     if (IsSame(Reading, path)) { Fraction = f; Progress?.Invoke(); }
                 })));
@@ -149,12 +183,41 @@ public sealed class Player
             Reading = null;
             if (Paths.Contains(path, Same))         // the list may have changed while reading
             {
-                if (loop != null) Loops[path] = loop; else Failed[path] = error!;
+                if (setup.Version == (setups.GetValueOrDefault(path)?.Version ?? 0)) stale.Remove(path);
+                var old = Loops.GetValueOrDefault(path);
+                if (loop != null) { if (old != null) Replace(old, loop, path); else Loops[path] = loop; }
+                else if (old != null) { stale.Remove(path); Status = "Could not read it again: " + error; }
+                else Failed[path] = error!;
                 if (IsSame(Waiting, path)) Open(path, playWhenReady);
             }
             Release();
             Tell();
         }
+    }
+
+    /// Same loop with a new setup: keeps its place, its mix and, if the tempo is the same, its speed.
+    void Replace(Loop old, Loop loop, string path)
+    {
+        if (old.Mix.Length == loop.Mix.Length) loop.Mix = old.Mix;
+        if (loop.Detected == old.Detected) loop.Target = old.Target;
+        Loops[path] = loop;
+        if (!IsSame(path, Selected)) return;
+        double place = (double)core.Position / old.Frames;
+        Load(loop);
+        core.Seek((int)(place * loop.Frames));
+        if (Playing && switchBy == null) core.Resume();
+    }
+    void Load(Loop loop)
+    {
+        if (loop.Stems != null) core.Load(loop.Stems); else core.Load(loop.Left, loop.Right);
+        SendMix(loop);
+        SendClick();
+        core.SetTempo(loop.Original, loop.Target);
+    }
+    /// The slider is squared so that half way sounds about half as loud.
+    void SendMix(Loop loop)
+    {
+        for (int i = 0; i < loop.Mix.Length; i++) core.SetStem(i, loop.Heard(i) ? loop.Mix[i].Level * loop.Mix[i].Level : 0);
     }
 
     // MARK: playing
@@ -171,27 +234,55 @@ public sealed class Player
             Tell();
             return;
         }
-        if (!IsSame(path, Selected))
+        if (IsSame(path, Selected))
         {
-            // every load starts fresh: detected tempo, normal speed, from the top
-            foreach (var l in Loops.Values) l.Original = l.Target = l.Detected;
-            Status = "";
-            Selected = path;
-            Release();
-            core.Load(loop.Left, loop.Right);
-            core.SetTempo(loop.Original, loop.Target);
-            if (Playing) core.Play();
+            if (switchBy != null) { switchBy = null; if (Playing) core.Resume(); }      // changed your mind: stay
         }
+        else if (switchBy != null || (fadeOut && Selected != null && core.Sounding))
+        {
+            Waiting = path; playWhenReady = play;
+            if (switchBy == null) { switchBy = DateTime.UtcNow.AddSeconds(FadeSeconds + 1); core.Stop(); }
+            Tell();
+            return;
+        }
+        else Select(path, loop);
         if (play && !Playing) Toggle();
         Tell();
+    }
+
+    /// Call often. Once the old loop has faded out, the one that was picked can start.
+    public void FinishSwitch()
+    {
+        if (switchBy is not { } by || (core.Sounding && DateTime.UtcNow < by)) return;
+        switchBy = null;
+        if (Waiting == null) Playing = false;
+        else if (Loops.TryGetValue(Waiting, out var loop))      // otherwise it opens when it has loaded
+        {
+            var path = Waiting;
+            Waiting = null;
+            Select(path, loop);
+            if (playWhenReady && !Playing) Toggle();
+        }
+        Tell();
+    }
+
+    void Select(string path, Loop loop)
+    {
+        // every load starts fresh: detected tempo, normal speed, from the top, all stems on
+        foreach (var l in Loops.Values) { l.Original = l.Target = l.Detected; l.Mix = l.Mix.Select(_ => new Mix()).ToArray(); }
+        Status = "";
+        Selected = path;
+        Release();
+        Load(loop);
+        if (Playing) core.Play();
     }
 
     public void Toggle()
     {
         if (Current == null) { if (Waiting != null) playWhenReady = true; return; }
         Playing = !Playing;
-        if (Playing) core.Play();
-        else { playWhenReady = false; core.Stop(); }    // stop means stop, also for a loop still loading
+        if (!Playing) playWhenReady = false;            // stop means stop, also for a loop still loading
+        if (switchBy == null) { if (Playing) core.Play(); else core.Stop(); }
         Tell();
     }
     public void Seek(double seconds) => core.Seek((int)(seconds * Core.SampleRate));
@@ -201,15 +292,25 @@ public sealed class Player
     {
         if (Current is { } l) SetTarget(Math.Clamp(Math.Round(l.Target + delta, MidpointRounding.AwayFromZero), 40, 240));
     }
+    /// Sets the tempo from the third tap on. A pause of two seconds starts a new count.
+    public void Tap(double seconds)
+    {
+        if (taps.Count > 0 && (seconds - taps[^1] > 2 || seconds <= taps[^1])) taps = [];
+        taps = [.. taps.TakeLast(7), seconds];
+        if (taps.Count > 2 && Current != null)
+            SetTarget(Math.Clamp(Math.Round(60 * (taps.Count - 1) / (seconds - taps[0]), MidpointRounding.AwayFromZero), 40, 240));
+    }
+    public void TapNow() => Tap(Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency);
+    public void TypeTempo(string text) => Typed(text, SetTarget);
     /// Return applies what was typed. Anything out of range leaves the tempo alone.
-    public void TypeTempo(string text)
+    public void Typed(string text, Action<double> set)
     {
         if (Current == null || text.Trim() == "") return;
         if (double.TryParse(text.Trim().Replace(',', '.'), System.Globalization.NumberStyles.AllowDecimalPoint,
                             System.Globalization.CultureInfo.InvariantCulture, out var bpm) && bpm is >= 40 and <= 240)
         {
             Status = "";
-            SetTarget(Math.Round(bpm, 1));
+            set(Math.Round(bpm, 1));
         }
         else { Status = "Type a tempo from 40 to 240"; Tell(); }
     }
@@ -218,6 +319,55 @@ public sealed class Player
     {
         Current!.Target = bpm;
         core.SetTempo(Current.Original, bpm);
+        Tell();
+    }
+
+    // MARK: Multitrack
+
+    void Remix(Action<Mix[]> change)
+    {
+        if (Current is not { } l) return;
+        change(l.Mix);
+        SendMix(l);
+        Tell();
+    }
+    /// Turns this stem on or off as heard and leaves the rest alone, so a solo becomes plain mutes first.
+    public void ToggleStem(int i) => Remix(mix =>
+    {
+        var heard = mix.Select((_, k) => Current!.Heard(k)).ToArray();
+        for (int k = 0; k < mix.Length; k++) { mix[k].On = heard[k]; mix[k].Solo = false; }
+        mix[i].On = !mix[i].On;
+    });
+    public void Mute(int i) => Remix(m => m[i].On = !m[i].On);
+    public void Solo(int i) => Remix(m => m[i].Solo = !m[i].Solo);
+    public void SetLevel(int i, double level) => Remix(m => m[i].Level = Math.Clamp(level, 0, 1));
+
+    Setup SetupOf(string path) => setups.TryGetValue(path, out var s) ? s : setups[path] = new();
+    /// The tempo was misread. The sound does not change, only the numbers.
+    public void Correct(double bpm)
+    {
+        if (Current is not { } l || bpm is < 30 or > 300) return;
+        SetupOf(Selected!).Tempo = bpm;
+        double target = l.Target * bpm / l.Original;
+        l.Original = l.Detected = bpm;
+        SetTarget(target);
+    }
+    public void CorrectStem(int i, double bpm)
+    {
+        if (Current?.Stems is { } s && bpm is >= 30 and <= 300) SetUp(x => x.Own[s.Names[i]] = bpm);
+    }
+    public double StemTempo(int i) => Current?.Stems is not { } s ? 0
+        : setups.GetValueOrDefault(Selected!)?.Own.TryGetValue(s.Names[i], out var own) == true ? own : s.OwnBpm(i);
+    public double? Sync { get => Selected != null ? setups.GetValueOrDefault(Selected)?.Sync : null; set => SetUp(x => x.Sync = value); }
+    /// Stretches the stems again in the background. What is playing carries on until that is ready.
+    void SetUp(Action<Setup> change)
+    {
+        if (Current?.Stems == null || !Paths.Contains(Selected!, Same)) return;
+        var setup = SetupOf(Selected!);
+        change(setup);
+        setup.Version++;
+        stale.Add(Selected!);
+        Preload();
         Tell();
     }
 
@@ -232,6 +382,7 @@ public sealed class Player
             case Key.Space: Toggle(); break;
             case Key.Up or Key.OemPlus or Key.Add: Step(1); break;
             case Key.Down or Key.OemMinus or Key.Subtract: Step(-1); break;
+            case Key.T: TapNow(); break;
             case Key.Right: Step(5); break;
             case Key.Left: Step(-5); break;
             default: return false;

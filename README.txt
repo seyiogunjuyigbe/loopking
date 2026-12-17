@@ -1,5 +1,5 @@
 LoopKing
-Version 1.4
+Version 1.5
 Loop an audio file on stage and change its tempo live without changing pitch.
 
 Install
@@ -12,6 +12,21 @@ Keys
 Space play/stop, up/down or +/- 1 BPM (no shift needed), left/right 5 BPM.
 Click a loop to open it, double-click to play it.
 Click the big tempo to type one (40 to 240), then press Return. Esc cancels.
+Tap T, or the Tap button, on the beat to set the tempo.
+
+Fades and metronome
+Fade in and Fade out take 3 seconds. With Fade out on, changing loop fades the old one out first.
+The metronome clicks while the loop plays, in the same output, so the audience hears it too.
+It follows the detected tempo. If that was read wrong, use /2, x2 or type the right one.
+
+Multitrack
+Put the stems of one song in a folder, switch to Multitrack and add the folder. It plays as one loop.
+- Stems must all start together on beat 1. WAV files are best: MP3 and M4A can add a small gap.
+- Leave a full mix out of the folder, or everything sounds twice.
+- Show stems as buttons (on or off) or as tracks (mute, solo, volume).
+- "Sync to" brings stems recorded at different tempos to one tempo. Correct a misread stem first.
+- Up to 32 stems. All go to one output.
+Every load starts with all stems on at full volume.
 
 Licence
 Copyright (C) 2026 Seyi Ogunjuyigbe.

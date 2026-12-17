@@ -25,6 +25,9 @@ static class Look
     public const string Pencil = "M 4,20 L 5,15 L 16,4 L 20,8 L 9,19 Z";
     public const string Folder = "M 3,6 H 9 L 11,8 H 21 V 19 H 3 Z";
     public const string Save = "M 12,3 V 14 M 7,10 L 12,15 L 17,10 M 4,20 H 20";
+    public const string Layers = "M 12,3 L 21,8 L 12,13 L 3,8 Z M 3,12 L 12,17 L 21,12 M 3,16 L 12,21 L 21,16";
+    public const string Squares = "M 4,4 H 10 V 10 H 4 Z M 14,4 H 20 V 10 H 14 Z M 4,14 H 10 V 20 H 4 Z M 14,14 H 20 V 20 H 14 Z";
+    public const string Rows = "M 4,6 H 20 M 4,12 H 20 M 4,18 H 20";
     public const string Plus = "M 12,4 V 20 M 4,12 H 20";
     public const string Back = "M 5,5 V 10 H 10 M 5.5,10 A 7.5,7.5 0 1 1 5,14";
     public const string Wave = "M 3,10 V 14 M 7.5,6 V 18 M 12,2 V 22 M 16.5,7 V 17 M 21,10 V 14";
@@ -57,7 +60,13 @@ static class Look
     }
     public static string Bpm(double bpm) => bpm.ToString("0.#");
     public static string Clock(double s) { int t = (int)Math.Max(0, s); return $"{t / 60}:{t % 60:00}"; }
-    public static string FileName(string path) => System.IO.Path.GetFileNameWithoutExtension(path);
+    public static string FileName(string path) => Directory.Exists(path) ? System.IO.Path.GetFileName(path) : System.IO.Path.GetFileNameWithoutExtension(path);
+    /// Only digits and a decimal mark get in.
+    public static void Digits(TextBox box) => box.TextChanging += (_, _) =>
+    {
+        var clean = string.Concat((box.Text ?? "").Where(c => char.IsAsciiDigit(c) || c is '.' or ','));
+        if (clean != (box.Text ?? "")) box.Text = clean;
+    };
 }
 
 /// A button that draws only its content, never takes the keys, and gives a little when pressed.
@@ -84,53 +93,42 @@ sealed class Press : Button
 }
 
 /// Waveform with the played part lit. Click or drag to jump.
-/// Times are shown as you hear them, so they change with the tempo.
 sealed class SeekBar : Control
 {
     readonly Player player;
-    readonly TextBlock now, end;
-    double seconds;
+    readonly Func<float[]> peaks;
+    readonly Func<bool> lit;
     bool dragging;
-    static readonly IBrush Unplayed = Look.White(0.22);
+    static readonly IBrush Unplayed = Look.White(0.22), Silent = Look.White(0.3);
 
-    public SeekBar(Player player, TextBlock now, TextBlock end)
+    public SeekBar(Player player, Func<float[]> peaks, Func<bool> lit)
     {
-        this.player = player; this.now = now; this.end = end;
-        Height = 100;
+        this.player = player; this.peaks = peaks; this.lit = lit;
         Cursor = new Cursor(StandardCursorType.Hand);
-    }
-    public void Tick()
-    {
-        if (!dragging) seconds = player.Position;
-        if (player.Current is { } l)
-        {
-            double speed = l.Target / l.Original;
-            string a = Look.Clock(seconds / speed), b = Look.Clock(l.Seconds / speed);
-            if (now.Text != a) now.Text = a;
-            if (end.Text != b) end.Text = b;
-        }
-        InvalidateVisual();
     }
     public override void Render(DrawingContext g)
     {
         g.FillRectangle(Brushes.Transparent, new Rect(Bounds.Size));        // so clicks land between the bars
         if (player.Current is not { } loop) return;
-        double w = Bounds.Width, h = Bounds.Height, played = Math.Min(seconds / loop.Seconds, 1) * w;
-        int count = Math.Clamp((int)(w / 5), 1, loop.Peaks.Length);
+        var all = peaks();
+        var hot = lit() ? Look.HotBrush : Silent;
+        double w = Bounds.Width, h = Bounds.Height, played = Math.Min((player.Dragging ?? player.Position) / loop.Seconds, 1) * w;
+        int count = Math.Clamp((int)(w / 5), 1, all.Length);
         for (int i = 0; i < count; i++)
         {
             float top = 0;
-            for (int k = i * loop.Peaks.Length / count; k < (i + 1) * loop.Peaks.Length / count; k++) top = Math.Max(top, loop.Peaks[k]);
+            for (int k = i * all.Length / count; k < (i + 1) * all.Length / count; k++) top = Math.Max(top, all[k]);
             double x = i * w / count, bar = Math.Max(3, top * h);
-            g.DrawRectangle(x < played ? Look.HotBrush : Unplayed, null, new RoundedRect(new Rect(x, (h - bar) / 2, 3, bar), 1.5));
+            g.DrawRectangle(x < played ? hot : Unplayed, null, new RoundedRect(new Rect(x, (h - bar) / 2, 3, bar), 1.5));
         }
         g.FillRectangle(Brushes.White, new Rect(played - 1, 0, 2, h));
     }
     void Drag(PointerEventArgs e)
     {
-        if (player.Current is { } l) seconds = l.Seconds * Math.Clamp(e.GetPosition(this).X / Bounds.Width, 0, 1);
-        Tick();
+        if (player.Current is { } l) player.Dragging = l.Seconds * Math.Clamp(e.GetPosition(this).X / Bounds.Width, 0, 1);
+        InvalidateVisual();
     }
+    void End() { dragging = false; player.Dragging = null; InvalidateVisual(); }
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
@@ -140,10 +138,10 @@ sealed class SeekBar : Control
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         if (!dragging) return;
-        dragging = false;
-        if (player.Current is { } l) player.Seek(Math.Min(seconds, l.Seconds - 0.01));
+        if (player.Current is { } l && player.Dragging is { } to) player.Seek(Math.Min(to, l.Seconds - 0.01));
+        End();
     }
-    protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e) => dragging = false;
+    protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e) { if (dragging) End(); }
 }
 
 /// Progress of one file, or "Waiting" until its turn comes.

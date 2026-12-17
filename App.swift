@@ -5,13 +5,54 @@ import AudioToolbox
 import UniformTypeIdentifiers
 
 let sampleRate = 48000.0
+let fadeSeconds = 3.0
+
+/// A folder of files that play as one loop. The audio itself lives in the core.
+final class Stems {
+    let raw = lp_stems_create(Int32(sampleRate))!
+    let names: [String]
+    var peaks: [[Float]] = []           // one waveform per stem, on a common scale
+    init(_ names: [String]) { self.names = names }
+    deinit { lp_stems_destroy(raw) }
+}
+
+/// What was asked of one entry: a corrected tempo, and for stems a tempo to bring them all to.
+struct Setup: Equatable {
+    var tempo: Double?
+    var sync: Double?
+    var own: [String: Double] = [:]     // corrected tempo of one stem, by name
+}
+
+/// A time signature. In 6/8 and 12/8 the tempo counts dotted quarters, so three clicks make a beat.
+struct Meter: Hashable {
+    let name: String, perBeat: Int32, perBar: Int32
+    static let common = Meter(name: "4/4", perBeat: 1, perBar: 4)
+    static let all = [Meter(name: "2/4", perBeat: 1, perBar: 2), Meter(name: "3/4", perBeat: 1, perBar: 3), common,
+                      Meter(name: "5/4", perBeat: 1, perBar: 5), Meter(name: "6/8", perBeat: 3, perBar: 6),
+                      Meter(name: "7/8", perBeat: 2, perBar: 7), Meter(name: "12/8", perBeat: 3, perBar: 12)]
+}
+
+/// How one stem is heard.
+struct Mix: Equatable {
+    var on = true
+    var solo = false
+    var level = 1.0                     // slider, 0...1
+}
 
 struct Loop: Identifiable {
     let id = UUID()
     let name: String
-    let left: [Float]
-    let right: [Float]
-    let detected: Double
+    var left: [Float] = []
+    var right: [Float] = []
+    var stems: Stems?                   // instead of left and right
+    var mix: [Mix] = []
+    /// While any stem is soloed, only soloed ones sound.
+    var heard: [Bool] {
+        let solo = mix.contains { $0.solo }
+        return mix.map { solo ? $0.solo : $0.on }
+    }
+    let frames: Int
+    var detected: Double
     let peaks: [Float]     // waveform outline, 0...1
     var original: Double
     var target: Double
@@ -28,6 +69,8 @@ final class Loading: ObservableObject {
     @Published var path: String?
     @Published var fraction = 0.0
 }
+
+enum Field: Equatable { case target, detected, sync, stem(Int) }
 
 func clockText(_ s: Double) -> String { String(format: "%d:%02d", Int(s) / 60, Int(s) % 60) }
 
@@ -83,11 +126,28 @@ final class Player: ObservableObject {
     let loading = Loading()
     @Published var waiting: String?                 // picked while still loading: opens when ready
     private var playWhenReady = false
+    private var switchBy: Date?                     // set while the old loop fades out before the next one
     @Published var playing = false
     @Published var devices: [OutputDevice] = []
     @Published var deviceChoice: AudioDeviceID = 0 { didSet { restartEngine() } }   // 0 = system default
     @Published var status = ""
     @Published var typedTempo: String?     // set while a tempo is being typed
+    @Published var typingInto = Field.target
+    @Published var multitrack = false
+    @Published var tracks = false          // Multitrack view: rows with waveforms instead of buttons
+    @Published var fadeIn = false { didSet { setFades() } }
+    @Published var fadeOut = false { didSet { setFades() } }
+    private func setFades() { lp_set_fades(core, fadeIn ? fadeSeconds : 0, fadeOut ? fadeSeconds : 0) }
+    @Published var metronome = false { didSet { sendClick() } }
+    @Published private var meters: [String: Meter] = [:]    // by path, forgotten on quit
+    var meter: Meter {
+        get { selected.flatMap { meters[$0] } ?? .common }
+        set { if let path = selected { meters[path] = newValue; sendClick() } }
+    }
+    private func sendClick() { lp_set_click(core, meter.perBeat, metronome ? meter.perBar : 0) }
+    private var taps: [TimeInterval] = []
+    @Published var setups: [String: Setup] = [:]    // by path, forgotten on quit
+    @Published var stale: Set<String> = []          // to be read again with a new setup
 
     let clock = Clock()
     private var timer: Timer?
@@ -97,7 +157,9 @@ final class Player: ObservableObject {
 
     init() {
         let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-            guard let self = self, !self.clock.dragging else { return }
+            guard let self = self else { return }
+            self.finishSwitch()
+            if self.clock.dragging { return }
             let now = Double(lp_position(self.core)) / sampleRate
             if now != self.clock.seconds { self.clock.seconds = now }
         }
@@ -158,7 +220,8 @@ final class Player: ObservableObject {
 
     var current: Loop? { selected.flatMap { loops[$0] } }
     func add(_ urls: [URL]) {
-        for url in urls where !url.hasDirectoryPath && !paths.contains(url.path) {
+        if !multitrack && urls.contains(where: \.hasDirectoryPath) { status = "Switch to Multitrack to add a folder of stems" }
+        for url in urls where (multitrack || !url.hasDirectoryPath) && !paths.contains(url.path) {
             paths.append(url.path)
         }
         for url in urls { failed[url.path] = nil }
@@ -167,6 +230,9 @@ final class Player: ObservableObject {
     func remove(_ path: String) {
         paths.removeAll { $0 == path }
         notes[path] = nil
+        setups[path] = nil
+        meters[path] = nil
+        stale.remove(path)
         if waiting == path { waiting = nil }
         release()
     }
@@ -199,12 +265,17 @@ final class Player: ObservableObject {
         }
         paths = []
         notes = [:]
+        setups = [:]
+        meters = [:]
+        stale = []
         waiting = nil
         let entries = text.split(separator: "\n").map {
             $0.split(separator: "\t", maxSplits: 1).map(String.init)
         }
         for e in entries where e.count == 2 { notes[e[0]] = e[1] }
-        add(entries.compactMap { $0.first }.map { URL(fileURLWithPath: $0) })
+        let urls = entries.compactMap { $0.first }.map { URL(fileURLWithPath: $0) }
+        if urls.contains(where: \.hasDirectoryPath) { multitrack = true }
+        add(urls)
     }
 
     /// Holds audio only for the files in the list, plus whatever is loaded in the player.
@@ -218,14 +289,15 @@ final class Player: ObservableObject {
     private func preload() {
         release()
         guard loading.path == nil else { return }
-        func unread(_ p: String) -> Bool { loops[p] == nil && failed[p] == nil }
-        guard let path = waiting.flatMap({ unread($0) ? $0 : nil }) ?? paths.first(where: unread) else { return }
+        func unread(_ p: String) -> Bool { (loops[p] == nil && failed[p] == nil) || stale.contains(p) }
+        guard let path = waiting.flatMap({ unread($0) ? $0 : nil }) ?? selected.flatMap({ stale.contains($0) ? $0 : nil }) ?? paths.first(where: unread) else { return }
         loading.fraction = 0
         loading.path = path
+        let setup = setups[path] ?? Setup()
         decoder.async { [weak self] in
             guard let self = self else { return }
             let result = Result {
-                try self.decode(URL(fileURLWithPath: path)) { f in
+                try self.decode(URL(fileURLWithPath: path), setup) { f in
                     DispatchQueue.main.async { self.loading.fraction = f }
                 }
             }
@@ -233,8 +305,13 @@ final class Player: ObservableObject {
                 self.loading.path = nil
                 // the list may have changed while reading
                 if self.paths.contains(path) {
+                    if setup == self.setups[path] ?? Setup() { self.stale.remove(path) }
                     switch result {
-                    case .success(let loop): self.loops[path] = loop
+                    case .success(let loop):
+                        if let old = self.loops[path] { self.replace(old, loop, path) } else { self.loops[path] = loop }
+                    case .failure(let error) where self.loops[path] != nil:
+                        self.stale.remove(path)
+                        self.status = "Could not read it again: \(error.localizedDescription)"
                     case .failure(let error): self.failed[path] = error.localizedDescription
                     }
                     if self.waiting == path { self.open(path, play: self.playWhenReady) }
@@ -244,8 +321,75 @@ final class Player: ObservableObject {
         }
     }
 
-    private func decode(_ url: URL, progress: (Double) -> Void) throws -> Loop {
-        func fail(_ m: String) -> NSError { NSError(domain: "LoopKing", code: 1, userInfo: [NSLocalizedDescriptionKey: m]) }
+    /// Same loop with a new setup: keeps its place, its mix and, if the tempo is the same, its speed.
+    private func replace(_ old: Loop, _ new: Loop, _ path: String) {
+        var loop = new
+        if old.mix.count == loop.mix.count { loop.mix = old.mix }
+        if loop.detected == old.detected { loop.target = old.target }
+        loops[path] = loop
+        guard path == selected else { return }
+        let place = Double(lp_position(core)) / Double(old.frames)
+        load(loop)
+        lp_seek(core, Int(place * Double(loop.frames)))
+        if playing && switchBy == nil { lp_resume(core) }
+    }
+
+    private func load(_ loop: Loop) {
+        if let stems = loop.stems { lp_load_stems(core, stems.raw) } else { lp_load(core, loop.left, loop.right, loop.frames) }
+        sendMix(loop)
+        sendClick()
+        lp_set_tempo(core, loop.original, loop.target)
+    }
+
+    /// The slider is squared so that half way sounds about half as loud.
+    private func sendMix(_ loop: Loop) {
+        for (i, on) in loop.heard.enumerated() { lp_set_stem(core, Int32(i), on ? Float(loop.mix[i].level * loop.mix[i].level) : 0) }
+    }
+
+    private func fail(_ m: String) -> NSError { NSError(domain: "LoopKing", code: 1, userInfo: [NSLocalizedDescriptionKey: m]) }
+
+    /// Only these carry encoder padding. Silence in a WAV is part of the loop.
+    private func padded(_ url: URL) -> Bool { ["mp3", "m4a", "aac", "mp4"].contains(url.pathExtension.lowercased()) }
+
+    private func decodeFolder(_ url: URL, _ setup: Setup, progress: @escaping (Double) -> Void) throws -> Loop {
+        let files = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+            .filter { UTType(filenameExtension: $0.pathExtension)?.conforms(to: .audio) == true }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        if files.isEmpty { throw fail("no audio files in this folder") }
+        if files.count > Int(LP_MAX_STEMS) { throw fail("more than \(LP_MAX_STEMS) stems") }
+        let stems = Stems(files.map { $0.deletingPathExtension().lastPathComponent })
+        let reading = setup.sync == nil ? 0.9 : 0.3
+        for (i, file) in files.enumerated() {
+            do {
+                let (l, r) = try read(file) { progress(reading * (Double(i) + $0) / Double(files.count)) }
+                if lp_stems_add(stems.raw, l, r, l.count) == 0 { throw fail("empty file") }
+            } catch { throw fail("\(file.lastPathComponent): \(error.localizedDescription)") }
+        }
+        final class Report { let tell: (Double) -> Void; var last = 0.0; init(_ f: @escaping (Double) -> Void) { tell = f } }
+        let report = Report { progress(reading + (1 - reading) * $0) }
+        let own = stems.names.map { setup.own[$0] ?? 0 }
+        let fine = withExtendedLifetime(report) {
+            lp_stems_finish(stems.raw, files.allSatisfy(padded) ? 1 : 0, setup.sync ?? 0, own, { context, f in
+                let r = Unmanaged<Report>.fromOpaque(context!).takeUnretainedValue()
+                if f - r.last >= 0.01 { r.last = f; r.tell(f) }
+            }, Unmanaged.passUnretained(report).toOpaque())
+        }
+        if fine == 0 { throw fail("shorter than one second") }
+        var peaks = [Float](repeating: 0, count: 600)
+        lp_stems_peaks(stems.raw, &peaks, 600)
+        stems.peaks = files.indices.map { i in
+            var p = [Float](repeating: 0, count: 600)
+            lp_stems_stem_peaks(stems.raw, Int32(i), &p, 600)
+            return p
+        }
+        let loudest = max(stems.peaks.compactMap { $0.max() }.max() ?? 1, 0.001)
+        stems.peaks = stems.peaks.map { $0.map { $0 / loudest } }
+        let bpm = setup.sync ?? setup.tempo ?? lp_stems_bpm(stems.raw)
+        return Loop(name: url.lastPathComponent, stems: stems, mix: files.map { _ in Mix() }, frames: lp_stems_frames(stems.raw),
+                    detected: bpm, peaks: peaks, original: bpm, target: bpm)
+    }
+
+    private func read(_ url: URL, progress: (Double) -> Void) throws -> ([Float], [Float]) {
         let file = try AVAudioFile(forReading: url)
         let inFormat = file.processingFormat
         if file.length <= 0 { throw fail("empty file") }
@@ -278,15 +422,21 @@ final class Player: ObservableObject {
             let got = Int(output.frameLength)
             l.append(contentsOf: UnsafeBufferPointer(start: output.floatChannelData![0], count: got))
             r.append(contentsOf: UnsafeBufferPointer(start: output.floatChannelData![channels > 1 ? 1 : 0], count: got))
-            // the last quarter is tempo detection and the waveform
-            let now = 0.75 * Double(file.framePosition) / Double(file.length)
+            let now = Double(file.framePosition) / Double(file.length)
             if now - shown >= 0.01 { shown = now; progress(now) }
             if state == .endOfStream || state == .error || got == 0 { break }
         }
+        return (l, r)
+    }
+
+    private func decode(_ url: URL, _ setup: Setup, progress: @escaping (Double) -> Void) throws -> Loop {
+        if url.hasDirectoryPath { return try decodeFolder(url, setup, progress: progress) }
+        // the last quarter is tempo detection and the waveform
+        var (l, r) = try read(url) { progress(0.75 * $0) }
         let n = l.count
 
         // Trim encoder padding only: near-silence, at most 100 ms per end.
-        let limit = Int(sampleRate / 10)
+        let limit = padded(url) ? Int(sampleRate / 10) : 0
         func quiet(_ i: Int) -> Bool { abs(l[i]) < 0.001 && abs(r[i]) < 0.001 }
         var start = 0, end = n
         while start < min(limit, n) && quiet(start) { start += 1 }
@@ -304,7 +454,7 @@ final class Player: ObservableObject {
         }
         let loudest = max(peaks.max() ?? 1, 0.001)
         peaks = peaks.map { $0 / loudest }
-        return Loop(name: url.deletingPathExtension().lastPathComponent, left: l, right: r,
+        return Loop(name: url.deletingPathExtension().lastPathComponent, left: l, right: r, frames: l.count,
                     detected: bpm, peaks: peaks, original: bpm, target: bpm)
     }
 
@@ -312,6 +462,8 @@ final class Player: ObservableObject {
     /// and whatever is playing carries on until then.
     func open(_ path: String, play: Bool) {
         NSApp.keyWindow?.makeFirstResponder(nil)    // hand the keys back to playback
+        // the list may send the same pick twice; that must not undo a double-click
+        let play = play || (waiting == path && playWhenReady)
         waiting = nil
         if loops[path] == nil {
             if let reason = failed[path] { status = "Cannot open this file: \(reason)"; return }
@@ -320,14 +472,33 @@ final class Player: ObservableObject {
             playWhenReady = play
             return
         }
-        if path != selected { select(path) }
+        if path == selected {
+            if switchBy != nil { switchBy = nil; if playing { lp_resume(core) } }     // changed your mind: stay
+        } else if switchBy != nil || (fadeOut && selected != nil && lp_is_sounding(core) != 0) {
+            waiting = path
+            playWhenReady = play
+            if switchBy == nil { switchBy = Date().addingTimeInterval(fadeSeconds + 1); lp_stop(core) }
+            return
+        } else { select(path) }
         if play && !playing { toggle() }
+    }
+
+    /// The old loop has faded out, so the one that was picked can start.
+    private func finishSwitch() {
+        guard let by = switchBy, lp_is_sounding(core) == 0 || Date() > by else { return }
+        switchBy = nil
+        guard let path = waiting else { playing = false; return }
+        guard loops[path] != nil else { return }      // opens when it has loaded
+        waiting = nil
+        select(path)
+        if playWhenReady && !playing { toggle() }
     }
 
     private func select(_ path: String) {
         // every load starts fresh: detected tempo, normal speed, from the top
         for (p, var l) in loops {
-            l.original = l.detected; l.target = l.detected; loops[p] = l
+            l.original = l.detected; l.target = l.detected
+            l.mix = l.mix.map { _ in Mix() }; loops[p] = l
         }
         guard let loop = loops[path] else { return }
         status = ""
@@ -335,8 +506,7 @@ final class Player: ObservableObject {
         selected = path
         release()
         let resume = playing
-        lp_load(core, loop.left, loop.right, loop.left.count)
-        lp_set_tempo(core, loop.original, loop.target)
+        load(loops[path] ?? loop)
         if resume { lp_play(core) }
     }
 
@@ -352,7 +522,7 @@ final class Player: ObservableObject {
         }
         playing.toggle()
         if !playing { playWhenReady = false }      // stop means stop, also for a loop still loading
-        if playing { lp_play(core) } else { lp_stop(core) }
+        if switchBy == nil { if playing { lp_play(core) } else { lp_stop(core) } }
     }
 
     private func update(_ change: (inout Loop) -> Void) {
@@ -366,14 +536,73 @@ final class Player: ObservableObject {
     func step(_ delta: Double) {
         update { $0.target = min(240, max(40, ($0.target + delta).rounded())) }
     }
+    /// Sets the tempo from the third tap on. A pause of two seconds starts a new count.
+    func tap(at time: TimeInterval) {
+        if let last = taps.last, time - last > 2 || time <= last { taps = [] }
+        taps = taps.suffix(7) + [time]
+        guard taps.count > 2 else { return }
+        let bpm = 60 * Double(taps.count - 1) / (time - taps[0])
+        update { $0.target = min(240, max(40, bpm.rounded())) }
+    }
     /// Return applies what was typed. Anything else leaves the tempo alone, so a half-typed number never plays.
     func applyTyped() {
         let text = (typedTempo ?? "").replacingOccurrences(of: ",", with: ".")
         typedTempo = nil
         if text.isEmpty { return }
+        let field = typingInto
         guard let bpm = Double(text), (40...240).contains(bpm) else { status = "Type a tempo from 40 to 240"; return }
         status = ""
-        update { $0.target = (bpm * 10).rounded() / 10 }
+        let value = (bpm * 10).rounded() / 10
+        switch field {
+        case .target: update { $0.target = value }
+        case .detected: correct(value)
+        case .sync: setUp { $0.sync = value }
+        case .stem(let i): correctStem(i, value)
+        }
+    }
+    func type(_ field: Field) { typingInto = field; typedTempo = "" }
+
+    // MARK: Multitrack
+
+    private func remix(_ change: (inout Loop) -> Void) {
+        update(change)
+        if let loop = current { sendMix(loop) }
+    }
+    /// Turns this stem on or off as heard and leaves the rest alone, so a solo becomes plain mutes first.
+    func toggleStem(_ i: Int) {
+        remix { l in
+            for (k, on) in l.heard.enumerated() { l.mix[k].on = on; l.mix[k].solo = false }
+            l.mix[i].on.toggle()
+        }
+    }
+    func mute(_ i: Int) { remix { $0.mix[i].on.toggle() } }
+    func solo(_ i: Int) { remix { $0.mix[i].solo.toggle() } }
+    func setLevel(_ i: Int, _ level: Double) { remix { $0.mix[i].level = level } }
+    /// The tempo was misread. The sound does not change, only the numbers.
+    func correct(_ bpm: Double) {
+        guard let path = selected, (30...300).contains(bpm) else { return }
+        setups[path, default: Setup()].tempo = bpm
+        update { $0.target *= bpm / $0.original; $0.original = bpm; $0.detected = bpm }
+    }
+    func correctStem(_ i: Int, _ bpm: Double) {
+        guard let name = current?.stems?.names[i], (30...300).contains(bpm) else { return }
+        setUp { $0.own[name] = bpm }
+    }
+    func stemTempo(_ i: Int) -> Double {
+        guard let path = selected, let stems = current?.stems else { return 0 }
+        return setups[path]?.own[stems.names[i]] ?? lp_stems_own_bpm(stems.raw, Int32(i))
+    }
+    var sync: Double? { selected.flatMap { setups[$0]?.sync } }
+    /// Stretches the stems again in the background. What is playing carries on until that is ready.
+    func setUp(_ change: (inout Setup) -> Void) {
+        guard let path = selected, paths.contains(path), current?.stems != nil else { return }
+        change(&setups[path, default: Setup()])
+        stale.insert(path)
+        preload()
+    }
+    var typedText: Binding<String> {
+        Binding(get: { self.typedTempo ?? "" },
+                set: { if self.typedTempo != nil { self.typedTempo = String($0.filter { "0123456789.,".contains($0) }.prefix(5)) } })
     }
     func resetTempo() { update { $0.target = $0.original } }
 
@@ -382,6 +611,7 @@ final class Player: ObservableObject {
         switch event.charactersIgnoringModifiers {
         case "=", "+": step(1); return true
         case "-", "_": step(-1); return true
+        case "t", "T": if !event.isARepeat { tap(at: event.timestamp) }; return true
         default: break
         }
         switch event.keyCode {
@@ -453,7 +683,7 @@ struct ContentView: View {
             sidebar.frame(width: 320).background(Color.side.ignoresSafeArea())
             controls.background(backdrop.ignoresSafeArea())
         }
-        .frame(minWidth: 880, minHeight: 640)
+        .frame(minWidth: 880, minHeight: player.multitrack ? 780 : 680)
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.hot, lineWidth: 3)
             .opacity(dropping ? 1 : 0).ignoresSafeArea().allowsHitTesting(false))
         .onDrop(of: [UTType.fileURL], isTargeted: $dropping) { providers in
@@ -466,7 +696,7 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .tint(.hot)
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: player.multitrack ? [.audio, .folder] : [.audio], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
             player.add(urls)
         }
@@ -478,7 +708,7 @@ struct ContentView: View {
             Color.stage
             RadialGradient(colors: [Color.hot.opacity(0.18), .clear], center: .center, startRadius: 0, endRadius: 460)
                 .opacity(player.playing ? 1 : 0)
-                .animation(.easeOut(duration: 0.35), value: player.playing)
+                .animation(.easeOut(duration: (player.playing ? player.fadeIn : player.fadeOut) ? fadeSeconds : 0.35), value: player.playing)
         }
     }
 
@@ -494,7 +724,7 @@ struct ContentView: View {
             if player.paths.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "waveform").font(.system(size: 44, weight: .semibold)).foregroundColor(.hot)
-                    Text("Drop audio files here").font(.headline).foregroundColor(.secondary)
+                    Text(player.multitrack ? "Drop audio files or\nfolders of stems here" : "Drop audio files here").multilineTextAlignment(.center).font(.headline).foregroundColor(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 list
@@ -543,13 +773,13 @@ struct ContentView: View {
         let noted = !(player.notes[path] ?? "").isEmpty
         return VStack(alignment: .leading, spacing: 3) {
             HStack {
-                Image(systemName: open && player.playing ? "speaker.wave.2.fill" : "music.note")
+                Image(systemName: open && player.playing ? "speaker.wave.2.fill" : player.loops[path]?.stems != nil ? "square.stack.3d.up.fill" : "music.note")
                     .foregroundColor(open ? .hot : .secondary)
                     .frame(width: 18)
                 Text(fileName(path)).font(.system(size: 14, weight: .semibold)).foregroundColor(.primary).lineLimit(1)
                 Spacer()
-                if let loop = player.loops[path] {
-                    Text("\(String(format: "%.0f", loop.target)) · \(clockText(Double(loop.left.count) / sampleRate * loop.original / loop.target))")
+                if let loop = player.loops[path], !player.stale.contains(path) {
+                    Text("\(String(format: "%.0f", loop.target)) · \(clockText(Double(loop.frames) / sampleRate * loop.original / loop.target))")
                         .foregroundColor(open ? .hot : .secondary).monospacedDigit()
                 } else if player.failed[path] == nil {
                     LoadingBar(loading: player.loading, path: path).frame(width: 90)
@@ -578,6 +808,16 @@ struct ContentView: View {
         let loop = player.current
         return VStack(spacing: 12) {
             HStack {
+                Picker("Mode", selection: $player.multitrack) {
+                    Text("Simple").tag(false)
+                    Text("Multitrack").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 180).focusable(false)
+                if player.multitrack {
+                    Picker("View", selection: $player.tracks) {
+                        Image(systemName: "square.grid.2x2.fill").accessibilityLabel("Buttons").tag(false)
+                        Image(systemName: "list.bullet").accessibilityLabel("Tracks").tag(true)
+                    }.pickerStyle(.segmented).labelsHidden().frame(width: 76).focusable(false).help("Stems as buttons or as tracks")
+                }
                 Spacer()
                 Image(systemName: "hifispeaker.fill").foregroundColor(.secondary)
                 Picker("Output", selection: $player.deviceChoice) {
@@ -600,11 +840,27 @@ struct ContentView: View {
             .frame(height: 86)
             tempoLine(loop).frame(height: 30)
             if let loop = loop {
-                SeekBar(player: player, clock: player.clock,
-                        length: Double(loop.left.count) / sampleRate,
-                        peaks: loop.peaks,
-                        speed: loop.target / loop.original)
-                    .padding(.horizontal, 12)
+                if player.multitrack, player.tracks, let stems = loop.stems {
+                    StemTracks(player: player, stems: stems, loop: loop)
+                } else {
+                    SeekBar(player: player, clock: player.clock,
+                            length: Double(loop.frames) / sampleRate,
+                            peaks: loop.peaks,
+                            speed: loop.target / loop.original,
+                            height: player.multitrack && loop.stems != nil ? 64 : 100)
+                        .padding(.horizontal, 12)
+                }
+                if let stems = loop.stems {
+                    if player.multitrack {
+                        if !player.tracks { StemButtons(player: player, stems: stems, on: loop.heard) }
+                        if lp_stems_uneven(stems.raw) != 0 {
+                            Text("Stems have different lengths").font(.caption).foregroundColor(.hot)
+                        }
+                    } else if loop.heard.contains(false) {
+                        let n = loop.heard.filter { !$0 }.count
+                        Text("\(n) stem\(n == 1 ? "" : "s") muted").font(.callout.weight(.medium)).foregroundColor(.hot)
+                    }
+                }
             }
             Spacer(minLength: 0)
             HStack(spacing: 16) {
@@ -630,10 +886,19 @@ struct ContentView: View {
                 step("+5", 5)
             }
             .opacity(loop == nil && player.waiting == nil ? 0.35 : 1)
+            HStack(spacing: 10) {
+                pill("Metronome", $player.metronome).help("Click along with the loop, in the same output")
+                Picker("Time signature", selection: $player.meter) {
+                    ForEach(Meter.all, id: \.self) { Text($0.name).tag($0) }
+                }.labelsHidden().frame(width: 70).focusable(false).disabled(loop == nil).help("Time signature")
+                pill("Fade in", $player.fadeIn).help("Fade in over \(Int(fadeSeconds)) seconds")
+                pill("Fade out", $player.fadeOut).help("Fade out over \(Int(fadeSeconds)) seconds")
+            }
             if let path = player.waiting {
                 HStack(spacing: 8) {
-                    Text("Loading \(fileName(path))").lineLimit(1).foregroundColor(.secondary)
-                    LoadingBar(loading: player.loading, path: path).frame(width: 160)
+                    let ready = player.loops[path] != nil
+                    Text("\(ready ? "Next:" : "Loading") \(fileName(path))").lineLimit(1).foregroundColor(.secondary)
+                    if !ready { LoadingBar(loading: player.loading, path: path).frame(width: 160) }
                 }.font(.caption).frame(height: 16)
             } else {
                 Text(player.status).foregroundColor(.red).font(.callout).lineLimit(1).frame(height: 16)
@@ -646,10 +911,23 @@ struct ContentView: View {
     func tempoLine(_ loop: Loop?) -> some View {
         HStack(spacing: 12) {
             if let loop = loop {
-                Text("Detected tempo \(bpmText(loop.original))").foregroundColor(.secondary)
+                if !player.multitrack && !player.metronome {
+                    Text("Detected tempo \(bpmText(loop.original))").foregroundColor(.secondary)
+                } else if player.sync == nil {
+                    Text("Detected").foregroundColor(.secondary)
+                    TempoFix(player: player, field: .detected, bpm: loop.original) { player.correct($0) }
+                }
+                if player.multitrack, loop.stems != nil {
+                    Text(player.sync == nil ? "Sync to" : "Synced to").foregroundColor(.secondary)
+                    SmallTempo(player: player, field: .sync, shown: player.sync.map(bpmText) ?? "Off")
+                    if player.sync != nil {
+                        Button { player.setUp { $0.sync = nil } } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
+                            .buttonStyle(Press()).focusable(false).help("Turn sync off").accessibilityLabel("Turn sync off")
+                    }
+                }
                 if abs(loop.target - loop.original) > 0.001 {
                     Button { player.resetTempo() } label: {
-                        Label("Reset speed", systemImage: "arrow.counterclockwise").foregroundColor(.hot)
+                        Label("Reset speed", systemImage: "arrow.counterclockwise").foregroundColor(.hot).fixedSize()
                             .padding(.horizontal, 12).frame(height: 28)
                             .background(Capsule().fill(Color.hot.opacity(0.15)))
                             .contentShape(Capsule())
@@ -657,6 +935,16 @@ struct ContentView: View {
                 }
             }
         }.font(.callout.weight(.medium))
+    }
+
+    func pill(_ title: String, _ on: Binding<Bool>) -> some View {
+        Button { on.wrappedValue.toggle() } label: {
+            Text(title).font(.system(size: 13, weight: .semibold)).foregroundColor(on.wrappedValue ? .black : .secondary)
+                .padding(.horizontal, 16).frame(height: 28)
+                .background(Capsule().fill(on.wrappedValue ? Color.hot : Color.raised)).contentShape(Capsule())
+        }
+        .buttonStyle(Press()).focusable(false)
+        .accessibilityValue(on.wrappedValue ? "On" : "Off")
     }
 
     func step(_ title: String, _ delta: Double) -> some View {
@@ -680,7 +968,163 @@ struct ContentView: View {
 }
 
 func fileName(_ path: String) -> String {
-    URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+    let url = URL(fileURLWithPath: path)
+    return url.hasDirectoryPath ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent
+}
+
+/// A small tempo you can click and type over.
+struct SmallTempo: View {
+    @ObservedObject var player: Player
+    let field: Field
+    let shown: String
+    @FocusState private var typing: Bool
+
+    var body: some View {
+        Group {
+            if player.typedTempo != nil && player.typingInto == field {
+                TextField("", text: player.typedText, prompt: Text("BPM"))
+                    .textFieldStyle(.plain).multilineTextAlignment(.center).foregroundColor(.hot).frame(width: 44)
+                    .focused($typing)
+                    .onAppear { DispatchQueue.main.async { typing = true } }
+                    .onChange(of: typing) { if !$0 && player.typingInto == field { player.typedTempo = nil } }
+            } else {
+                Button { player.type(field) } label: {
+                    Text(shown).foregroundColor(.primary).monospacedDigit().frame(minWidth: 44).contentShape(Rectangle())
+                }.buttonStyle(Press()).focusable(false).help("Click to type a tempo")
+            }
+        }
+        .padding(.horizontal, 4).frame(height: 24)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.raised))
+    }
+}
+
+/// A tempo read from the audio, with ways to put it right.
+struct TempoFix: View {
+    @ObservedObject var player: Player
+    let field: Field
+    let bpm: Double
+    let set: (Double) -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            button("÷2", "Half", bpm / 2)
+            SmallTempo(player: player, field: field, shown: bpmText(bpm))
+            button("×2", "Double", bpm * 2)
+        }
+    }
+    func button(_ title: String, _ spoken: String, _ value: Double) -> some View {
+        Button { set(value) } label: {
+            Text(title).foregroundColor(.secondary).frame(width: 26, height: 24)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.raised)).contentShape(Rectangle())
+        }.buttonStyle(Press()).focusable(false).accessibilityLabel("\(spoken) the detected tempo")
+    }
+}
+
+/// Lit is heard.
+struct StemButton: View {
+    let player: Player
+    let name: String
+    let index: Int
+    let on: Bool
+
+    var body: some View {
+        Button { player.toggleStem(index) } label: {
+            Text(name).font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                .foregroundColor(on ? .black : .secondary)
+                .padding(.horizontal, 8).frame(maxWidth: .infinity).frame(height: 36)
+                .background(RoundedRectangle(cornerRadius: 9).fill(on ? Color.hot : Color.raised))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(Press()).focusable(false).help(name)
+        .accessibilityLabel(name).accessibilityValue(on ? "On" : "Muted")
+    }
+}
+
+/// The stems stacked, each with its own waveform. Any of them can be clicked to jump.
+struct StemTracks: View {
+    @ObservedObject var player: Player
+    let stems: Stems
+    let loop: Loop
+
+    var body: some View {
+        let length = Double(loop.frames) / sampleRate, speed = loop.target / loop.original, heard = loop.heard
+        VStack(spacing: 4) {
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    ForEach(loop.mix.indices, id: \.self) { i in
+                        HStack(spacing: 12) {
+                            controls(i, loop.mix[i]).frame(width: player.sync == nil ? 170 : 220)
+                            Waveform(player: player, clock: player.clock, length: length, peaks: stems.peaks[i], lit: heard[i])
+                        }.frame(height: 52)
+                    }
+                }
+            }
+            .frame(height: min(CGFloat(loop.mix.count), 4.4) * 60 - 8)
+            Times(clock: player.clock, length: length, speed: speed)
+        }.padding(.horizontal, 12)
+    }
+
+    private func controls(_ i: Int, _ mix: Mix) -> some View {
+        let name = stems.names[i]
+        return VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                Text(name).font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                    .foregroundColor(loop.heard[i] ? .white : .secondary).help(name)
+                Spacer(minLength: 0)
+                if player.sync != nil {
+                    TempoFix(player: player, field: .stem(i), bpm: player.stemTempo(i)) { player.correctStem(i, $0) }
+                        .font(.caption.weight(.medium))
+                }
+            }.frame(height: 24)
+            HStack(spacing: 6) {
+                key("M", "Mute", name, mix.on ? nil : .white) { player.mute(i) }
+                key("S", "Solo", name, mix.solo ? .hot : nil) { player.solo(i) }
+                Slider(value: Binding(get: { mix.level }, set: { player.setLevel(i, $0) }), in: 0...1)
+                    .controlSize(.small).tint(.hot).focusable(false)
+                    .help("Volume \(Int((mix.level * 100).rounded()))%").accessibilityLabel("\(name) volume")
+            }.frame(height: 24)
+        }
+    }
+
+    private func key(_ letter: String, _ title: String, _ name: String, _ lit: Color?, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(letter).font(.system(size: 12, weight: .bold)).foregroundColor(lit == nil ? .secondary : .black)
+                .frame(width: 30, height: 24)
+                .background(RoundedRectangle(cornerRadius: 6).fill(lit ?? Color.raised))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(Press()).focusable(false).help(title)
+        .accessibilityLabel("\(title) \(name)").accessibilityValue(lit == nil ? "Off" : "On")
+    }
+}
+
+/// One button per stem.
+struct StemButtons: View {
+    @ObservedObject var player: Player
+    let stems: Stems
+    let on: [Bool]
+
+    var body: some View {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 124), spacing: 8)], spacing: 8) {
+                    ForEach(on.indices, id: \.self) { i in
+                        VStack(spacing: 4) {
+                            StemButton(player: player, name: stems.names[i], index: i, on: on[i])
+                            if player.sync != nil {
+                                TempoFix(player: player, field: .stem(i), bpm: player.stemTempo(i)) { player.correctStem(i, $0) }
+                                    .font(.caption.weight(.medium))
+                            }
+                        }
+                    }
+                }.padding(.horizontal, 12)
+            }
+            .frame(height: height)
+    }
+    /// Two rows show and a third peeks out, so it is clear there is more to scroll to.
+    var height: CGFloat {
+        let one: CGFloat = player.sync == nil ? 36 : 64
+        return on.count > 6 ? one * 2.4 + 16 : on.count > 3 ? one * 2 + 8 : one
+    }
 }
 
 /// The big tempo. Click it to type one.
@@ -692,18 +1136,17 @@ struct TempoNumber: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            if player.typedTempo != nil {
-                TextField("", text: Binding(get: { player.typedTempo ?? "" },
-                                            set: { if player.typedTempo != nil { player.typedTempo = String($0.filter { "0123456789.,".contains($0) }.prefix(5)) } }),
+            if player.typedTempo != nil && player.typingInto == .target {
+                TextField("", text: player.typedText,
                           prompt: Text(bpmText(loop?.target ?? 0)).foregroundColor(.white.opacity(0.2)))
                     .textFieldStyle(.plain).font(face).foregroundColor(.hot)
                     .multilineTextAlignment(.trailing).frame(width: 230)
                     .focused($typing)
                     .onAppear { DispatchQueue.main.async { typing = true } }
-                    .onChange(of: typing) { if !$0 { player.typedTempo = nil } }
+                    .onChange(of: typing) { if !$0 && player.typingInto == .target { player.typedTempo = nil } }
                 Text("BPM").font(.system(size: 18, weight: .bold, design: .rounded)).foregroundColor(.secondary)
             } else {
-                Button { player.typedTempo = "" } label: {
+                Button { player.type(.target) } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
                         Text(loop.map { bpmText($0.target) } ?? "–").font(face)
                             .lineLimit(1).minimumScaleFactor(0.5)
@@ -713,6 +1156,13 @@ struct TempoNumber: View {
                     }.contentShape(Rectangle())
                 }
                 .buttonStyle(Press()).focusable(false).disabled(loop == nil).help("Click to type a tempo")
+                Button { player.tap(at: NSApp.currentEvent?.timestamp ?? ProcessInfo.processInfo.systemUptime) } label: {
+                    Text("Tap").font(.system(size: 15, weight: .bold, design: .rounded)).foregroundColor(.white)
+                        .frame(width: 56, height: 40)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.raised)).contentShape(Rectangle())
+                }
+                .buttonStyle(Press()).focusable(false).disabled(loop == nil).help("Tap the beat to set the tempo, or press T")
+                .accessibilityLabel("Tap tempo")
             }
         }
     }
@@ -736,17 +1186,46 @@ struct LoadingBar: View {
     }
 }
 
-/// Waveform with the played part lit. Click or drag to jump.
-/// Times are shown as you hear them, so they change with the tempo.
 struct SeekBar: View {
+    let player: Player
+    let clock: Clock
+    let length: Double
+    let peaks: [Float]
+    let speed: Double
+    let height: CGFloat
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Waveform(player: player, clock: clock, length: length, peaks: peaks).frame(height: height)
+            Times(clock: clock, length: length, speed: speed)
+        }
+    }
+}
+
+/// Place and length as you hear them, so they change with the tempo.
+struct Times: View {
+    @ObservedObject var clock: Clock
+    let length: Double
+    let speed: Double
+
+    var body: some View {
+        HStack {
+            Text(clockText(clock.seconds / speed)).monospacedDigit()
+            Spacer()
+            Text(clockText(length / speed)).monospacedDigit()
+        }.font(.system(size: 15, weight: .semibold, design: .rounded)).foregroundColor(.secondary)
+    }
+}
+
+/// Waveform with the played part lit. Click or drag to jump.
+struct Waveform: View {
     let player: Player
     @ObservedObject var clock: Clock
     let length: Double
     let peaks: [Float]
-    let speed: Double
+    var lit = true
 
     var body: some View {
-        VStack(spacing: 4) {
             GeometryReader { geo in
                 Canvas { context, size in
                     let played = CGFloat(min(clock.seconds / length, 1)) * size.width
@@ -762,7 +1241,7 @@ struct SeekBar: View {
                         else { after.addRoundedRect(in: bar, cornerSize: CGSize(width: 1.5, height: 1.5)) }
                     }
                     context.fill(after, with: .color(.white.opacity(0.22)))
-                    context.fill(before, with: .color(.hot))
+                    context.fill(before, with: .color(lit ? .hot : .white.opacity(0.3)))
                     context.fill(Path(CGRect(x: played - 1, y: 0, width: 2, height: size.height)), with: .color(.white))
                 }
                 .contentShape(Rectangle())
@@ -776,13 +1255,6 @@ struct SeekBar: View {
                         player.seek(min(clock.seconds, length - 0.01))
                     })
             }
-            .frame(height: 100)
-            HStack {
-                Text(clockText(clock.seconds / speed)).monospacedDigit()
-                Spacer()
-                Text(clockText(length / speed)).monospacedDigit()
-            }.font(.system(size: 15, weight: .semibold, design: .rounded)).foregroundColor(.secondary)
-        }
     }
 }
 

@@ -39,7 +39,7 @@ var broken = Path.Combine(dir, "Broken.wav"); File.WriteAllText(broken, "not aud
 foreach (var extra in args.Skip(1))
 {
     var sw = Stopwatch.StartNew();
-    try { var l = Decoder.Decode(extra, _ => { }); Check("decode " + Path.GetFileName(extra), l.Left.Max() > 0.1 && l.Seconds > 20, $"{l.Seconds:0.00} s, {l.Detected:0.0} BPM, {sw.ElapsedMilliseconds} ms"); }
+    try { var l = Decoder.Decode(extra, new(), _ => { }); Check("decode " + Path.GetFileName(extra), l.Left.Max() > 0.1 && l.Seconds > 20, $"{l.Seconds:0.00} s, {l.Detected:0.0} BPM, {sw.ElapsedMilliseconds} ms"); }
     catch (Exception e) { Check("decode " + Path.GetFileName(extra), false, e.Message); }
 }
 
@@ -49,7 +49,18 @@ var player = new Player(sound);
 var w = new MainWindow(player);
 w.Show();
 
-void Run(double ms) { var sw = Stopwatch.StartNew(); do { Dispatcher.UIThread.RunJobs(); Thread.Sleep(2); } while (sw.ElapsedMilliseconds < ms); }
+// the real message loop, so the window's own timer runs too
+void Run(double ms)
+{
+    Dispatcher.UIThread.RunJobs();
+    var frame = new DispatcherFrame();
+    using var stop = new Timer(_ => Dispatcher.UIThread.Post(() => frame.Continue = false, DispatcherPriority.Background), null, (int)ms, Timeout.Infinite);
+    Dispatcher.UIThread.PushFrame(frame);
+    Dispatcher.UIThread.RunJobs();
+}
+int ticks = 0; var probe = new DispatcherTimer(TimeSpan.FromMilliseconds(33), DispatcherPriority.Render, (_, _) => ticks++); probe.Start();
+Dispatcher.UIThread.RunJobs(); Thread.Sleep(200); Dispatcher.UIThread.RunJobs(); int before0 = ticks; Run(500);
+Check("timers run", ticks > before0, $"{before0} without the message loop, {ticks} with it"); probe.Stop();
 bool Until(Func<bool> f, double s = 60) { var sw = Stopwatch.StartNew(); while (!f() && sw.Elapsed.TotalSeconds < s) Run(5); return f(); }
 void Shot(string name) { Run(450); AvaloniaHeadlessPlatform.ForceRenderTimerTick(); w.CaptureRenderedFrame()?.Save(Path.Combine(dir, name + ".png")); }
 Control RowOf(string path) => w.GetVisualDescendants().OfType<Control>().First(c => c.GetType().Name == "Row" && (string)c.GetType().GetField("Path")!.GetValue(c)! == path);
@@ -129,6 +140,85 @@ Check("unplugging falls back and keeps its place", player.DeviceId == null && so
 var list = Path.Combine(dir, "set.looplist");
 player.SaveList(list); player.Remove(a); player.Notes.Clear(); player.OpenList(list);
 Check("list saves and opens with notes", player.Paths.Count == 4 && player.Notes[a].StartsWith("drums + keys"), File.ReadAllText(list).Replace('\n', '|'));
+
+// MARK: fades, tap, metronome
+Run(100);       // the list was just reopened
+Click(At(RowOf(a), 60, 12)); if (!player.Playing) Key(PhysicalKey.Space);
+Button("Fade out"); Button("Fade in"); Check("fade toggles", player.FadeIn && player.FadeOut);
+Run(3200);
+Click(At(RowOf(b), 60, 12)); Check("a switch waits for the fade", player.Selected == a && player.Waiting == b);
+Shot("6-next");
+Check("then the next loop starts", Until(() => player.Selected == b, 6) && player.Playing && player.Position < 1, player.Position);
+Run(3200);      // faded in
+Key(PhysicalKey.Space); Check("stop fades out", !player.Playing && player.Sounding);
+Check("and ends", Until(() => !player.Sounding, 5));
+Button("Fade out"); Button("Fade in");
+double firstTap = 0, lastTap = 0; var watch = Stopwatch.StartNew();
+for (int i = 0; i < 6; i++) { lastTap = watch.Elapsed.TotalSeconds; if (i == 0) firstTap = lastTap; Key(PhysicalKey.T); Run(490); }
+double tapped = 60 * 5 / (lastTap - firstTap);
+Check("tapping T sets the tempo", Math.Abs(Bpm() - tapped) <= 1.5 && Bpm() == Math.Round(Bpm()), Bpm());
+w.KeyPressQwerty(PhysicalKey.T, RawInputModifiers.None); for (int i = 0; i < 8; i++) { Run(60); w.KeyPressQwerty(PhysicalKey.T, RawInputModifiers.None); } w.KeyReleaseQwerty(PhysicalKey.T, RawInputModifiers.None);
+Check("a held T counts once", Math.Abs(Bpm() - tapped) < 10, Bpm());
+Button("Reset speed");
+Button("Metronome"); player.Meter = Meter.All.First(m => m.Name == "6/8"); Run(50);
+Check("metronome on, 6/8", player.Metronome && player.Meter.PerBar == 6);
+double read = player.Current!.Original;
+Button("Half the detected tempo"); Check("misread tempo halves without changing speed", Math.Abs(player.Current.Original - read / 2) < 0.01 && Math.Abs(Bpm() - read / 2) < 0.01, Bpm());
+Button("Double the detected tempo"); Check("and doubles back", Math.Abs(Bpm() - read) < 0.01, Bpm());
+Shot("7-metronome");
+Button("Metronome");
+Click(At(RowOf(a), 60, 12)); Check("time signature belongs to the song", player.Meter == Meter.Common, player.Meter.Name);
+
+// MARK: Multitrack
+string Folder(string name, params (string File, double Bpm, double Seconds)[] files)
+{
+    var path = Path.Combine(dir, name); Directory.CreateDirectory(path);
+    foreach (var f in files) Make(Path.Combine(name, f.File), f.Bpm, f.Seconds);
+    return path;
+}
+string set1 = Folder("Sunday 1.5", ("10 Vocals", 100, 12), ("2 Bass", 100, 12), ("1 Drums", 100, 12)), mixed = Folder("Mixed", ("Bass", 100, 12), ("Drums", 120, 10)),
+       many = Folder("Many", Enumerable.Range(1, 14).Select(i => ($"Stem {i}", 100.0, 5.0)).ToArray()), none = Folder("None");
+foreach (var p in player.Paths.ToList()) if (p != a) player.Remove(p);
+player.Add([set1]); Check("Simple refuses a folder and says why", player.Paths.Count == 1 && player.Status.StartsWith("Switch to Multitrack"), player.Status);
+if (!player.Playing) Key(PhysicalKey.Space);
+Button("Multitrack"); Check("switching mode keeps playing", player.Multitrack && player.Playing);
+player.Add([set1 + Path.DirectorySeparatorChar, mixed, many, none]);
+Check("folders load", Until(() => player.Loops.Count == 4 && player.Failed.ContainsKey(none)), $"{player.Loops.Count} ok, {player.Failed.Count} failed: {player.Failed.GetValueOrDefault(none)}");
+Click(At(RowOf(set1), 60, 12), 2); Loop L() => player.Current!;
+Check("folder plays, natural order, name keeps its dot", player.Playing && L().Name == "Sunday 1.5" && L().Stems!.Names.SequenceEqual(["1 Drums", "2 Bass", "10 Vocals"]), string.Join(", ", L().Stems!.Names));
+Check("folder tempo", Math.Abs(L().Detected - 100) < 1, L().Detected);
+bool[] H() => Enumerable.Range(0, L().Mix.Length).Select(L().Heard).ToArray();
+Shot("8-buttons");
+Button("2 Bass"); Check("button mutes one stem", H() is [true, false, true]);
+Button("Simple"); Shot("9-simple"); Check("Simple keeps the mix", H() is [true, false, true] && player.Playing);
+Button("Multitrack"); Button("Tracks"); Button("2 Bass".Insert(0, "Mute ")); Check("M brings it back", H() is [true, true, true]);
+Button("Solo 1 Drums"); Check("solo", H() is [true, false, false]);
+Button("Solo 10 Vocals"); Check("two solos", H() is [true, false, true]);
+Button("Mute 1 Drums"); Check("solo beats mute", H() is [true, false, true]);
+Control Named(string n) => w.GetVisualDescendants().OfType<Control>().First(c => Avalonia.Automation.AutomationProperties.GetName(c) == n);
+var vol = Named("1 Drums volume"); Click(At(vol, vol.Bounds.Width / 2, 12)); Check("volume slider", Math.Abs(L().Mix[0].Level - 0.5) < 0.02, L().Mix[0].Level);
+Shot("10-tracks");
+var waves = w.GetVisualDescendants().OfType<Control>().Where(c => c.GetType().Name == "SeekBar" && c.IsEffectivelyVisible).ToList();
+Click(At(waves[1], waves[1].Bounds.Width * 0.5, 26)); Check("click a track to jump", waves.Count == 3 && Math.Abs(player.Position - 6) < 1.5, player.Position);
+sound.Level = 0; foreach (var i in new[] { 0, 1, 2 }) player.SetLevel(i, 0); Run(400); sound.Level = 0; Run(700); Check("all faders down is silent", sound.Level < 0.001, sound.Level);
+Click(At(RowOf(a), 60, 12)); Click(At(RowOf(set1), 60, 12)); Check("every load starts with all stems on", H().All(x => x) && L().Mix.All(m => m.Level == 1));
+sound.Level = 0; Run(800); Check("and sounds", sound.Level > 0.2, sound.Level);
+
+Click(At(RowOf(mixed), 60, 12)); player.Seek(6); Run(50);
+void TypeInto(string button, string text) { Button(button); foreach (var c in text) w.KeyTextInput(c.ToString()); Run(30); Key(PhysicalKey.Enter); }
+TypeInto("Type the sync tempo", "110"); Check("sync is asked for and the old sound carries on", player.Sync == 110 && player.Playing && player.IsStale(mixed));
+Check("synced", Until(() => !player.IsStale(mixed)) && player.Playing && L().Detected == 110 && Bpm() == 110, $"{player.StemTempo(0):0.0} and {player.StemTempo(1):0.0} to {L().Detected}");
+Shot("11-synced");
+double was = player.StemTempo(1);
+Button("Half the tempo of Drums"); Check("one stem's tempo corrected", Until(() => !player.IsStale(mixed)) && Math.Abs(player.StemTempo(1) - was / 2) < 0.01, player.StemTempo(1));
+Button("Turn sync off"); Check("sync off", Until(() => !player.IsStale(mixed)) && player.Sync == null && player.Playing);
+Click(At(RowOf(many), 60, 12)); Shot("12-many-tracks"); Button("Buttons"); Shot("13-many-buttons");
+player.SetNote(many, "Keys starts, drums in at bar 5\nsecond line\nthird line"); w.Height = 690; Run(50); Shot("14-low-window");
+var times = w.GetVisualDescendants().OfType<TextBlock>().First(t => t.Text == "0:05" && t.FontSize == 15); var slower = Named("Slower by 5 BPM");
+Check("the times stay clear of the buttons", At(times, 0, times.Bounds.Height).Y <= At(slower, 0, 0).Y, $"{At(times, 0, times.Bounds.Height).Y:0} above {At(slower, 0, 0).Y:0}");
+var last = Named("Fade out"); Check("everything fits a low window", At(last, 0, last.Bounds.Height).Y <= w.Bounds.Height, At(last, 0, last.Bounds.Height).Y);
+var list2 = Path.Combine(dir, "stems.looplist"); player.SaveList(list2); player.Multitrack = false; player.OpenList(list2);
+Check("a list with folders turns Multitrack on", player.Multitrack && player.Paths.Count == 5);
 
 w.Close();
 Console.WriteLine(failures == 0 ? "ALL OK" : $"{failures} FAILED");

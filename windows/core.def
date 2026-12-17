@@ -11,3 +11,19 @@ EXPORTS
   lp_position
   lp_render
   lp_detect_bpm
+  lp_stems_create
+  lp_stems_destroy
+  lp_stems_add
+  lp_stems_finish
+  lp_stems_frames
+  lp_stems_bpm
+  lp_stems_own_bpm
+  lp_stems_uneven
+  lp_stems_peaks
+  lp_load_stems
+  lp_set_stem
+  lp_set_fades
+  lp_resume
+  lp_is_sounding
+  lp_stems_stem_peaks
+  lp_set_click
